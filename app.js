@@ -404,8 +404,14 @@ export function broadcastsHtml(g, { compact = false } = {}) {
     return `<p class="tv none">No broadcast listed</p>`;
   }
   if (compact) {
-    const names = [...new Set(g.broadcasts.map((b) => b.name))];
-    return `<p class="tv"><span class="tv-icon" aria-hidden="true">TV</span> ${esc(names.join(", "))}</p>`;
+    const seen = new Set();
+    const names = [];
+    for (const b of g.broadcasts) {
+      if (seen.has(b.name)) continue;
+      seen.add(b.name);
+      names.push(b.kind === "Radio" ? `${b.name} (radio)` : b.name);
+    }
+    return `<p class="tv">${esc(names.join(", "))}</p>`;
   }
   const groups = ["national", "home", "away"]
     .map((scope) => {
