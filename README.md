@@ -1,0 +1,19 @@
+# NBA Scores
+
+A simple NBA scores page. It loads data in your browser from ESPN's public JSON endpoints (no API key) and shows times in Mountain Time (Denver).
+
+**Site:** https://douglas278.github.io/nba-scores/
+
+- **Scores:** today's games with team logos, records, score, status (tip time in MT, live with quarter and clock, or Final) and TV/streaming listings. Use the arrows or **Today** to change the day. Denver Nuggets games are highlighted and listed first. Click a game to see the leaders (game leaders once it starts, season per-game leaders before).
+- **Upcoming:** the next 7 days, grouped by day, with tip times in MT and every broadcast ESPN lists (national, home-team and away-team outlets).
+- **Nuggets schedule:** a toggle in Upcoming that lists the Nuggets' remaining games with their broadcasts and marks each one Home or Away.
+
+Auto-refresh runs every 30 seconds while a game is live, otherwise every 5 minutes. If a refresh fails or comes back empty, the page keeps showing the last good data and its "last updated" time. The last good data is also saved in the browser (localStorage).
+
+Data sources:
+- Scoreboard: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=YYYYMMDD`
+- Nuggets schedule: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/7/schedule`
+
+Note: ESPN often leaves out the Nuggets' local TV home, Altitude Sports.
+
+Unofficial page, not affiliated with the NBA or ESPN.

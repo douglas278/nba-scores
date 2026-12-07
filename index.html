@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NBA Scores</title>
+  <meta name="description" content="NBA scores, upcoming games and TV listings in Mountain Time, with Nuggets games first.">
+  <meta name="theme-color" content="#eef2f6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e1318" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="NBA Scores">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to scores</a>
+  <header class="top">
+    <div class="top-inner">
+      <div>
+        <h1>NBA Scores</h1>
+        <p id="updated" class="updated" aria-live="polite">Loading…</p>
+      </div>
+      <button type="button" id="refresh" class="btn refresh" aria-label="Refresh scores">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+            d="M20 12a8 8 0 1 1-2.2-5.5M20 4v5h-5"/>
+        </svg>
+        <span class="refresh-label">Refresh</span>
+      </button>
+    </div>
+    <nav class="tabs" aria-label="Views">
+      <div class="tabs-inner" role="tablist">
+        <button type="button" role="tab" id="tab-scores" class="tab" data-view="scores" aria-controls="view-scores" aria-selected="true">Scores</button>
+        <button type="button" role="tab" id="tab-upcoming" class="tab" data-view="upcoming" aria-controls="view-upcoming" aria-selected="false">Upcoming <span class="tab-sub">7 days</span></button>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <p id="status" class="status" role="status" hidden></p>
+
+    <section id="view-scores" role="tabpanel" aria-labelledby="tab-scores">
+      <div class="datenav">
+        <button type="button" id="prev-day" class="btn icon-btn" aria-label="Previous day">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <h2 id="day-label" class="day-label">Today</h2>
+        <button type="button" id="next-day" class="btn icon-btn" aria-label="Next day">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+        </button>
+        <button type="button" id="today-btn" class="btn today-btn">Today</button>
+      </div>
+      <div id="games" class="games" aria-live="off">
+        <p class="placeholder card">Loading scores…</p>
+      </div>
+    </section>
+
+    <section id="view-upcoming" role="tabpanel" aria-labelledby="tab-upcoming" hidden>
+      <div class="upcoming-head">
+        <div>
+          <h2 id="upcoming-label">Next 7 days</h2>
+          <p id="upcoming-caption" class="caption">All times Mountain Time (MT).</p>
+        </div>
+        <div class="segmented" role="group" aria-label="Upcoming filter">
+          <button type="button" id="filter-all" class="seg" aria-pressed="true">All teams</button>
+          <button type="button" id="filter-nuggets" class="seg" aria-pressed="false">Nuggets schedule</button>
+        </div>
+      </div>
+      <div id="upcoming">
+        <p class="placeholder card">Loading upcoming games…</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>Scores, schedules and TV listings from <a href="https://www.espn.com/nba/scoreboard" rel="noopener noreferrer">ESPN</a>. Times are Mountain Time (Denver). Tap or click a game for leaders.</p>
+    <p>ESPN often doesn't list the Nuggets' local TV home, Altitude Sports (some games also air free on KTVD My20 and 9NEWS), so a Nuggets game with no Nuggets broadcast listed may still be on Altitude.</p>
+    <p>Unofficial page, not affiliated with the NBA or ESPN.</p>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

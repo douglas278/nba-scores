@@ -1,0 +1,14 @@
+{
+  "name": "NBA Scores",
+  "short_name": "NBA Scores",
+  "description": "NBA scores, upcoming games and TV listings in Mountain Time.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0e1318",
+  "theme_color": "#1a222b",
+  "lang": "en",
+  "icons": [
+    { "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
