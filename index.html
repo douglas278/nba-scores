@@ -75,10 +75,24 @@
   </main>
 
   <footer>
-    <p>Scores, schedules and TV listings from <a href="https://www.espn.com/nba/scoreboard" rel="noopener noreferrer">ESPN</a>. Times are Mountain Time (Denver). Tap or click a game for leaders.</p>
+    <p>Scores, schedules and TV listings from <a href="https://www.espn.com/nba/scoreboard" rel="noopener noreferrer">ESPN</a>. Times are Mountain Time (Denver). Tap or click a game for the box score, team stats and line score.</p>
     <p>ESPN often doesn't list the Nuggets' local TV home, Altitude Sports (some games also air free on KTVD My20 and 9NEWS), so a Nuggets game with no Nuggets broadcast listed may still be on Altitude.</p>
     <p>Unofficial page, not affiliated with the NBA or ESPN.</p>
   </footer>
+
+
+  <dialog id="game-modal" class="modal" aria-labelledby="gm-title">
+    <div class="gm-panel">
+      <header class="gm-head">
+        <h2 id="gm-title" class="gm-title">Game stats</h2>
+        <button type="button" id="gm-close" class="btn gm-close" aria-label="Close game stats">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>
+          <span>Close</span>
+        </button>
+      </header>
+      <div id="gm-body" class="gm-body"></div>
+    </div>
+  </dialog>
 
   <script type="module" src="app.js"></script>
 </body>

@@ -5,12 +5,13 @@ export const TZ = "America/Denver";
 export const NUGGETS_ID = "7";
 export const SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard";
 export const NUGGETS_SCHEDULE_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/7/schedule";
+export const SUMMARY_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary";
 export const UPCOMING_DAYS = 7;
 export const LIVE_REFRESH_MS = 30 * 1000;
 export const IDLE_REFRESH_MS = 5 * 60 * 1000;
 export const CACHE_PREFIX = "nba-scores:v1:";
 
-const LOGO_BASE = "https://a.espncdn.com/i/teamlogos/nba/500";
+const LOGO_BASE = "https://a.espncdn.com/i/teamlogos/nba";
 
 // ---------------------------------------------------------------- dates (Denver)
 
@@ -85,7 +86,7 @@ function logoFor(team, dark) {
   if (fromList?.href) return fromList.href;
   if (!dark && team?.logo) return team.logo;
   if (dark && team?.logoDark) return team.logoDark;
-  return `${LOGO_BASE}/${dark ? "500-dark/" : ""}scoreboard/${abbr}.png`;
+  return `${LOGO_BASE}/${dark ? "500-dark" : "500"}/scoreboard/${abbr}.png`;
 }
 
 const LEADER_KEYS = {
@@ -268,6 +269,180 @@ export function statusInfo(g) {
   return { kind: "pre", text: formatTipMT(g.start) };
 }
 
+// ---------------------------------------------------------------- game summary (box score)
+
+// Player columns in the order Doug asked for. Values are looked up by ESPN key.
+const PLAYER_COLUMNS = [
+  ["minutes", "MIN"],
+  ["points", "PTS"],
+  ["rebounds", "REB"],
+  ["assists", "AST"],
+  ["steals", "STL"],
+  ["blocks", "BLK"],
+  ["turnovers", "TO"],
+  ["fieldGoalsMade-fieldGoalsAttempted", "FG"],
+  ["threePointFieldGoalsMade-threePointFieldGoalsAttempted", "3PT"],
+  ["freeThrowsMade-freeThrowsAttempted", "FT"],
+  ["plusMinus", "+/-"],
+];
+export const PLAYER_COLUMN_LABELS = PLAYER_COLUMNS.map(([, label]) => label);
+
+// Team stats, in display order. Only rows present in the data are shown.
+const TEAM_STAT_ROWS = [
+  ["fieldGoalsMade-fieldGoalsAttempted", "FG"],
+  ["fieldGoalPct", "Field goal %", "%"],
+  ["threePointFieldGoalsMade-threePointFieldGoalsAttempted", "3PT"],
+  ["threePointFieldGoalPct", "3-point %", "%"],
+  ["freeThrowsMade-freeThrowsAttempted", "FT"],
+  ["freeThrowPct", "Free throw %", "%"],
+  ["totalRebounds", "Rebounds"],
+  ["offensiveRebounds", "Offensive rebounds"],
+  ["defensiveRebounds", "Defensive rebounds"],
+  ["assists", "Assists"],
+  ["steals", "Steals"],
+  ["blocks", "Blocks"],
+  ["totalTurnovers", "Turnovers"],
+  ["turnoverPoints", "Points conceded off turnovers"],
+  ["fastBreakPoints", "Fast break points"],
+  ["pointsInPaint", "Points in paint"],
+  ["fouls", "Fouls"],
+  ["technicalFouls", "Technical fouls"],
+  ["largestLead", "Largest lead"],
+  ["leadChanges", "Lead changes"],
+];
+
+function summaryTeam(c) {
+  const t = c?.team || {};
+  const records = c?.record || c?.records || [];
+  const rec = records.find((r) => r?.type === "total") || records[0];
+  return {
+    id: String(t.id ?? ""),
+    abbr: t.abbreviation || "",
+    name: t.displayName || t.name || "TBD",
+    short: t.shortDisplayName || t.name || t.abbreviation || "TBD",
+    logo: logoFor(t, false),
+    logoDark: logoFor(t, true),
+    score: str(c?.score),
+    winner: c?.winner === true,
+    record: rec?.summary || rec?.displayValue || "",
+    homeAway: c?.homeAway || "",
+    linescores: (c?.linescores || []).map((l) => str(l?.displayValue ?? l?.value)),
+  };
+}
+
+function statMap(list) {
+  const m = {};
+  for (const st of Array.isArray(list) ? list : []) {
+    if (st?.name) m[st.name] = str(st.displayValue);
+  }
+  return m;
+}
+
+function parsePlayerGroup(teamBlock) {
+  const group = (teamBlock?.statistics || [])[0];
+  if (!group || !Array.isArray(group.athletes)) return null;
+  const keys = Array.isArray(group.keys) ? group.keys : [];
+  const pick = (arr) => {
+    const out = {};
+    for (const [key] of PLAYER_COLUMNS) {
+      const i = keys.indexOf(key);
+      out[key] = i >= 0 && Array.isArray(arr) && arr[i] != null ? String(arr[i]) : "";
+    }
+    return out;
+  };
+  const players = group.athletes.map((a) => ({
+    name: a?.athlete?.shortName || a?.athlete?.displayName || "",
+    fullName: a?.athlete?.displayName || "",
+    pos: a?.athlete?.position?.abbreviation || "",
+    jersey: a?.athlete?.jersey || "",
+    starter: a?.starter === true,
+    dnp: a?.didNotPlay === true || !Array.isArray(a?.stats) || a.stats.length === 0,
+    reason: a?.reason || "",
+    stats: pick(a?.stats),
+  }));
+  const starters = players.filter((p) => !p.dnp && p.starter);
+  const bench = players.filter((p) => !p.dnp && !p.starter);
+  const dnp = players.filter((p) => p.dnp);
+  return {
+    teamId: String(teamBlock?.team?.id ?? ""),
+    abbr: teamBlock?.team?.abbreviation || "",
+    starters,
+    bench,
+    dnp,
+    totals: Array.isArray(group.totals) && group.totals.length ? pick(group.totals) : null,
+  };
+}
+
+// Parse ESPN summary JSON into a compact object. ok=false if it isn't a summary.
+export function parseSummary(json, eventId = "") {
+  if (!json || typeof json !== "object") return { ok: false };
+  const comp = json.header?.competitions?.[0];
+  if (!comp && !json.boxscore) return { ok: false };
+  const competitors = Array.isArray(comp?.competitors) ? comp.competitors : [];
+  const home = summaryTeam(competitors.find((c) => c.homeAway === "home") || competitors[1]);
+  const away = summaryTeam(competitors.find((c) => c.homeAway === "away") || competitors[0]);
+  const type = comp?.status?.type || {};
+
+  const playerBlocks = Array.isArray(json.boxscore?.players) ? json.boxscore.players : [];
+  const byTeam = (team) => {
+    const block = playerBlocks.find((b) => String(b?.team?.id ?? "") === team.id) ||
+      playerBlocks.find((b) => b?.team?.abbreviation && b.team.abbreviation === team.abbr);
+    return block ? parsePlayerGroup(block) : null;
+  };
+  const players = { away: byTeam(away), home: byTeam(home) };
+
+  const teamBlocks = Array.isArray(json.boxscore?.teams) ? json.boxscore.teams : [];
+  const teamStatsOf = (team, fallbackIdx) => {
+    const block = teamBlocks.find((b) => String(b?.team?.id ?? "") === team.id) ||
+      teamBlocks.find((b) => b?.team?.abbreviation && b.team.abbreviation === team.abbr) ||
+      teamBlocks[fallbackIdx];
+    return statMap(block?.statistics);
+  };
+  const awayStats = teamStatsOf(away, 0);
+  const homeStats = teamStatsOf(home, 1);
+  // Before tip-off ESPN lists season averages instead of game stats; only show game stats.
+  const gameTeamStats = "pointsInPaint" in awayStats || "pointsInPaint" in homeStats ||
+    "fieldGoalsMade-fieldGoalsAttempted" in awayStats || "fieldGoalsMade-fieldGoalsAttempted" in homeStats;
+  const teamStats = gameTeamStats
+    ? TEAM_STAT_ROWS
+        .filter(([key]) => key in awayStats || key in homeStats)
+        .map(([key, label, suffix]) => ({
+          key,
+          label,
+          away: awayStats[key] != null && awayStats[key] !== "" ? awayStats[key] + (suffix || "") : "–",
+          home: homeStats[key] != null && homeStats[key] !== "" ? homeStats[key] + (suffix || "") : "–",
+        }))
+    : [];
+
+  const nPeriods = Math.max(away.linescores.length, home.linescores.length);
+  return {
+    ok: true,
+    id: String(eventId || json.header?.id || comp?.id || ""),
+    state: type.state || "",
+    statusName: type.name || "",
+    neutral: comp?.neutralSite === true,
+    away,
+    home,
+    players,
+    teamStats,
+    nPeriods,
+    hasBox: Boolean((players.away && (players.away.starters.length || players.away.bench.length || players.away.dnp.length)) ||
+      (players.home && (players.home.starters.length || players.home.bench.length || players.home.dnp.length))),
+  };
+}
+
+export async function fetchSummary(eventId) {
+  const json = await fetchJson(`${SUMMARY_URL}?event=${encodeURIComponent(eventId)}`);
+  const parsed = parseSummary(json, eventId);
+  if (!parsed.ok) throw new Error("Unexpected data");
+  return parsed;
+}
+
+export function periodHeader(i) {
+  if (i < 4) return String(i + 1);
+  return i === 4 ? "OT" : `${i - 3}OT`;
+}
+
 // ---------------------------------------------------------------- fetch
 
 function sleep(ms) {
@@ -323,7 +498,7 @@ export function readCache(key, storage = storageOrNull()) {
     const raw = storage.getItem(CACHE_PREFIX + key);
     if (!raw) return null;
     const data = JSON.parse(raw);
-    return data && Array.isArray(data.games) ? data : null;
+    return data && (Array.isArray(data.games) || data.summary) ? data : null;
   } catch {
     return null;
   }
@@ -350,6 +525,17 @@ export function pruneCache(storage = storageOrNull(), todayYmd = denverYmd()) {
       const d = k.slice((CACHE_PREFIX + "day:").length);
       if (d < cutoff || d > ahead) storage.removeItem(k);
     }
+    // Keep only the 12 most recently viewed game summaries.
+    const sums = [];
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (!k || !k.startsWith(CACHE_PREFIX + "summary:")) continue;
+      let at = 0;
+      try { at = JSON.parse(storage.getItem(k))?.fetchedAt || 0; } catch { at = 0; }
+      sums.push([at, k]);
+    }
+    sums.sort((a, b) => b[0] - a[0]);
+    for (const [, k] of sums.slice(12)) storage.removeItem(k);
   } catch {
     // ignore
   }
@@ -447,15 +633,15 @@ export function leadersHtml(g) {
   </div>`;
 }
 
-export function scoreCardHtml(g, expanded) {
+export function scoreCardHtml(g) {
   const s = statusInfo(g);
   const showScore = g.state !== "pre";
-  return `<article class="game card${g.nuggets ? " nuggets" : ""}${expanded ? " open" : ""}" data-id="${esc(g.id)}">
-    <button type="button" class="game-main" aria-expanded="${expanded ? "true" : "false"}" aria-controls="d-${esc(g.id)}">
+  return `<article class="game card${g.nuggets ? " nuggets" : ""}" data-id="${esc(g.id)}">
+    <button type="button" class="game-main" aria-haspopup="dialog" aria-controls="game-modal">
       <div class="game-head">
         <span class="st st-${s.kind}">${s.kind === "live" ? `<span class="live-dot" aria-hidden="true"></span>` : ""}${esc(s.text)}</span>
         ${g.nuggets ? `<span class="badge">Nuggets</span>` : ""}
-        <span class="more" aria-hidden="true">${expanded ? "Hide leaders" : "Leaders"} <svg viewBox="0 0 24 24" width="14" height="14"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg></span>
+        <span class="more" aria-hidden="true">Box score <svg viewBox="0 0 24 24" width="14" height="14"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/></svg></span>
       </div>
       <div class="teams">
         ${teamRowHtml(g.away, g, { showScore, side: "away" })}
@@ -466,7 +652,6 @@ export function scoreCardHtml(g, expanded) {
         ${g.note ? `<span class="note">${esc(g.note)}</span>` : ""}
       </div>
     </button>
-    <div class="details" id="d-${esc(g.id)}"${expanded ? "" : " hidden"}>${expanded ? leadersHtml(g) : ""}</div>
   </article>`;
 }
 
@@ -496,10 +681,12 @@ export function upcomingRowHtml(g, { nuggetsView = false } = {}) {
     </div>`;
   }
   const result = g.state !== "pre" ? `<span class="up-score">${esc(g.away.score)}–${esc(g.home.score)}</span>` : "";
-  return `<article class="up-row card${g.nuggets ? " nuggets" : ""}">
+  return `<article class="up-row card${g.nuggets ? " nuggets" : ""}" data-id="${esc(g.id)}">
+    <button type="button" class="up-open" aria-haspopup="dialog" aria-controls="game-modal">
     <div class="up-time"><span class="st st-${s.kind}">${s.kind === "live" ? `<span class="live-dot" aria-hidden="true"></span>` : ""}${esc(s.text)}</span>${result}</div>
     ${matchup}
     <div class="up-tv">${broadcastsHtml(g)}${g.note ? `<p class="note">${esc(g.note)}</p>` : ""}</div>
+    </button>
   </article>`;
 }
 
@@ -512,6 +699,301 @@ export function groupByDay(games) {
   return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
+// ---------------------------------------------------------------- game stats panel
+
+const BOX_COLS = [
+  ["minutes", "MIN"],
+  ["points", "PTS"],
+  ["rebounds", "REB"],
+  ["assists", "AST"],
+  ["steals", "STL"],
+  ["blocks", "BLK"],
+  ["turnovers", "TO"],
+  ["fieldGoalsMade-fieldGoalsAttempted", "FG"],
+  ["threePointFieldGoalsMade-threePointFieldGoalsAttempted", "3PT"],
+  ["freeThrowsMade-freeThrowsAttempted", "FT"],
+  ["plusMinus", "+/-"],
+];
+
+function reasonText(r) {
+  if (!r) return "DNP";
+  const t = r.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()).replace(/'S\b/g, "'s");
+  return `DNP – ${t}`;
+}
+
+function playerRowHtml(p) {
+  const pos = p.pos ? ` <small>${esc(p.pos)}</small>` : "";
+  if (p.dnp) {
+    return `<tr class="dnp"><th scope="row" class="pl">${esc(p.name)}${pos}</th><td class="dnp-reason" colspan="${BOX_COLS.length}">${esc(reasonText(p.reason))}</td></tr>`;
+  }
+  const cells = BOX_COLS.map(([key, label]) => `<td${label === "PTS" ? ' class="pts"' : ""}>${esc(p.stats[key] || "–")}</td>`).join("");
+  return `<tr><th scope="row" class="pl">${esc(p.name)}${pos}</th>${cells}</tr>`;
+}
+
+function groupRowHtml(label) {
+  return `<tr class="grp"><th scope="rowgroup" colspan="${BOX_COLS.length + 1}">${esc(label)}</th></tr>`;
+}
+
+export function boxScoreHtml(group, team, sideLabel) {
+  if (!group || !(group.starters.length || group.bench.length || group.dnp.length)) return "";
+  const head = BOX_COLS.map(([, label]) => `<th scope="col">${esc(label)}</th>`).join("");
+  const body = [
+    group.starters.length ? groupRowHtml("Starters") + group.starters.map(playerRowHtml).join("") : "",
+    group.bench.length ? groupRowHtml("Bench") + group.bench.map(playerRowHtml).join("") : "",
+    group.dnp.length ? groupRowHtml("Did not play") + group.dnp.map(playerRowHtml).join("") : "",
+  ].join("");
+  const totals = group.totals
+    ? `<tr class="tot"><th scope="row" class="pl">Team</th>${BOX_COLS.map(([key]) => `<td>${esc(group.totals[key] || "")}</td>`).join("")}</tr>`
+    : "";
+  return `<section class="box">
+    <h3 class="gm-h3">${logoHtml(team)}<span>${esc(team.name)}</span>${sideLabel ? `<small>${esc(sideLabel)}</small>` : ""}</h3>
+    <div class="scroll" tabindex="0" role="region" aria-label="${esc(team.short)} box score, scroll sideways for more">
+      <table class="box-table">
+        <thead><tr><th scope="col" class="pl">Player</th>${head}</tr></thead>
+        <tbody>${body}</tbody>
+        ${totals ? `<tfoot>${totals}</tfoot>` : ""}
+      </table>
+    </div>
+  </section>`;
+}
+
+export function lineScoreHtml(away, home, neutral = false) {
+  away = { ...(away || {}), linescores: Array.isArray(away?.linescores) ? away.linescores : [] };
+  home = { ...(home || {}), linescores: Array.isArray(home?.linescores) ? home.linescores : [] };
+  const n = Math.max(away.linescores.length, home.linescores.length);
+  if (!n) return "";
+  const heads = Array.from({ length: n }, (_, i) => `<th scope="col">${periodHeader(i)}</th>`).join("");
+  const row = (t, side) => {
+    const cells = Array.from({ length: n }, (_, i) => `<td>${esc(t.linescores[i] ?? "–")}</td>`).join("");
+    const label = neutral ? "" : ` <small>${side}</small>`;
+    return `<tr><th scope="row" class="pl">${esc(t.abbr || t.short)}${label}</th>${cells}<td class="tot-col">${esc(t.score || "–")}</td></tr>`;
+  };
+  return `<section class="lines">
+    <h3 class="gm-h3 plain">Line score</h3>
+    <div class="scroll">
+      <table class="line-table">
+        <thead><tr><th scope="col" class="pl">Team</th>${heads}<th scope="col" class="tot-col">T</th></tr></thead>
+        <tbody>${row(away, "Away")}${row(home, "Home")}</tbody>
+      </table>
+    </div>
+  </section>`;
+}
+
+export function teamStatsHtml(rows, away, home) {
+  if (!rows?.length) return "";
+  const body = rows
+    .map((r) => `<tr><td class="ts-away">${esc(r.away)}</td><th scope="row">${esc(r.label)}</th><td class="ts-home">${esc(r.home)}</td></tr>`)
+    .join("");
+  return `<section class="teamstats">
+    <h3 class="gm-h3 plain">Team stats</h3>
+    <table class="ts-table">
+      <thead><tr><th scope="col" class="ts-away">${esc(away.abbr || away.short)}</th><th scope="col"></th><th scope="col" class="ts-home">${esc(home.abbr || home.short)}</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table>
+  </section>`;
+}
+
+// Header of the panel: both teams with scores and status, from the latest scoreboard game
+// (kept fresh by the normal refresh) with the summary as a fallback.
+export function modalHeaderHtml(g, sum) {
+  const away = g?.away || sum?.away || {};
+  const home = g?.home || sum?.home || {};
+  const s = g ? statusInfo(g) : { kind: sum?.state === "post" ? "final" : sum?.state === "in" ? "live" : "pre", text: sum?.state === "post" ? "Final" : "" };
+  const showScore = g ? g.state !== "pre" : sum?.state && sum.state !== "pre";
+  const neutral = g ? g.neutral : sum?.neutral;
+  const team = (t, side) => {
+    const label = neutral ? "" : side;
+    const meta = [label, t.record].filter(Boolean).join(" · ");
+    return `<div class="gm-team">
+      ${logoHtml(t)}
+      <span class="gm-team-name">${esc(t.name || t.short || "TBD")}</span>
+      ${meta ? `<span class="team-meta">${esc(meta)}</span>` : ""}
+      <span class="gm-score">${showScore ? esc(t.score || "–") : ""}</span>
+    </div>`;
+  };
+  const when = g?.start ? `${shortDayFmt.format(ymdAsUtcNoon(g.day || denverYmd(new Date(g.start))))} · ` : "";
+  return `<div class="gm-score-head${(g?.nuggets) ? " nuggets" : ""}">
+    ${team(away, "Away")}
+    <div class="gm-mid">
+      <span class="st st-${s.kind}">${s.kind === "live" ? `<span class="live-dot" aria-hidden="true"></span>` : ""}${esc(s.text)}</span>
+      <span class="gm-date">${esc(when.replace(/ · $/, ""))}</span>
+    </div>
+    ${team(home, "Home")}
+  </div>`;
+}
+
+
+// ---------------------------------------------------------------- game modal state
+
+const modalState = {
+  open: false,
+  id: null,
+  game: null, // scoreboard game (leaders, status, broadcasts)
+  summaries: new Map(), // id -> { summary, fetchedAt, stale }
+  opener: null,
+  pushed: false,
+};
+
+function findGameById(id) {
+  const pools = [];
+  for (const e of state.days.values()) pools.push(e.games || []);
+  for (const d of Object.values(state.upcoming?.days || {})) pools.push(d.games || []);
+  if (state.nuggets?.games) pools.push(state.nuggets.games);
+  for (const games of pools) {
+    const g = games.find((x) => x.id === id);
+    if (g) return g;
+  }
+  return null;
+}
+
+function summaryKey(id) {
+  return `summary:${id}`;
+}
+
+function readSummaryCache(id) {
+  const c = readCache(summaryKey(id));
+  return c && c.summary ? c : null;
+}
+
+// Is the fresh summary "worse" than what we have (lost its box score)?
+function summaryHasContent(sum) {
+  return Boolean(sum && (sum.hasBox || sum.teamStats?.length || sum.nPeriods));
+}
+
+const summaryInflight = new Map(); // id -> Promise, so refresh and open don't double-fetch
+
+function loadSummary(id) {
+  if (summaryInflight.has(id)) return summaryInflight.get(id);
+  const p = (async () => {
+    try {
+      const sum = await fetchSummary(id);
+      const prev = modalState.summaries.get(id) || readSummaryCache(id);
+      if (prev && summaryHasContent(prev.summary) && !summaryHasContent(sum)) {
+        modalState.summaries.set(id, { ...prev, stale: true });
+      } else {
+        const entry = { summary: sum, fetchedAt: Date.now(), stale: false };
+        modalState.summaries.set(id, entry);
+        writeCache(summaryKey(id), entry);
+      }
+    } catch {
+      const prev = modalState.summaries.get(id) || readSummaryCache(id);
+      if (prev) modalState.summaries.set(id, { ...prev, stale: true });
+    }
+  })().finally(() => {
+    summaryInflight.delete(id);
+  });
+  summaryInflight.set(id, p);
+  return p;
+}
+
+function currentSummaryEntry() {
+  if (!modalState.id) return null;
+  if (modalState.summaries.has(modalState.id)) return modalState.summaries.get(modalState.id);
+  const cached = readSummaryCache(modalState.id);
+  if (cached) modalState.summaries.set(modalState.id, cached);
+  return cached;
+}
+
+function renderGameModal() {
+  const modal = $("game-modal");
+  if (!modal || !modalState.open) return;
+  const g = findGameById(modalState.id) || modalState.game;
+  modalState.game = g || modalState.game;
+  const entry = currentSummaryEntry();
+  const sum = entry?.summary || null;
+  $("gm-title").textContent = g
+    ? `${g.away.short} ${g.neutral ? "vs" : "at"} ${g.home.short}`
+    : sum ? `${sum.away.short} ${sum.neutral ? "vs" : "at"} ${sum.home.short}` : "Game stats";
+
+  const parts = [];
+  parts.push(modalHeaderHtml(g, sum));
+
+  const statusBits = [];
+  if (entry?.fetchedAt) {
+    statusBits.push(`${entry.stale ? "Last updated" : "Updated"} ${formatUpdated(entry.fetchedAt)}`);
+  }
+  if (entry?.stale) statusBits.push("Refresh failed or returned no data. Still showing the last good stats.");
+  if (statusBits.length) parts.push(`<p class="gm-updated${entry?.stale ? " stale" : ""}">${esc(statusBits.join(" · "))}</p>`);
+
+  // Leaders (existing view) at the top.
+  if (g) parts.push(`<section class="gm-leaders card">${leadersHtml(g)}</section>`);
+
+  if (!sum) {
+    if (summaryInflight.has(modalState.id)) parts.push(`<p class="placeholder card">Loading box score…</p>`);
+    else parts.push(`<p class="placeholder card">Couldn't load the box score. It will retry on the next refresh.</p>`);
+  } else {
+    const away = sum.away?.abbr || sum.away?.id ? sum.away : g?.away || sum.away;
+    const home = sum.home?.abbr || sum.home?.id ? sum.home : g?.home || sum.home;
+    // Prefer scoreboard scores for the line-score total when available.
+    const lineAway = { ...away, score: g?.away?.score && g.state !== "pre" ? g.away.score : away.score };
+    const lineHome = { ...home, score: g?.home?.score && g.state !== "pre" ? g.home.score : home.score };
+    parts.push(lineScoreHtml(lineAway, lineHome, g ? g.neutral : sum.neutral));
+
+    const gameState = g?.state || sum.state;
+    if (sum.hasBox) {
+      const neutral = g ? g.neutral : sum.neutral;
+      parts.push(boxScoreHtml(sum.players.away, away, neutral ? "" : "Away"));
+      parts.push(boxScoreHtml(sum.players.home, home, neutral ? "" : "Home"));
+    } else if (gameState === "pre") {
+      parts.push(`<p class="placeholder card">The box score will appear once the game starts.</p>`);
+    } else {
+      parts.push(`<p class="placeholder card">No player stats listed for this game.</p>`);
+    }
+    parts.push(teamStatsHtml(sum.teamStats, away, home));
+  }
+
+  if (g) {
+    parts.push(`<section class="gm-tv"><h3 class="gm-h3 plain">Broadcast</h3>${broadcastsHtml(g)}</section>`);
+  }
+  const body = $("gm-body");
+  // Keep the scroll position when refreshing in place.
+  const top = body.scrollTop;
+  const scrolls = [...body.querySelectorAll(".scroll")].map((el) => el.scrollLeft);
+  body.innerHTML = parts.filter(Boolean).join("");
+  body.scrollTop = top;
+  body.querySelectorAll(".scroll").forEach((el, i) => { if (scrolls[i]) el.scrollLeft = scrolls[i]; });
+}
+
+function openGameModal(id, opener) {
+  if (!id) return;
+  const modal = $("game-modal");
+  modalState.open = true;
+  modalState.id = id;
+  modalState.game = findGameById(id);
+  modalState.opener = opener || document.activeElement;
+  renderGameModal();
+  if (!modal.open) {
+    if (typeof modal.showModal === "function") modal.showModal();
+    else modal.setAttribute("open", "");
+  }
+  document.documentElement.classList.add("modal-open");
+  try {
+    history.pushState({ nbaGameModal: id }, "");
+    modalState.pushed = true;
+  } catch {
+    modalState.pushed = false;
+  }
+  $("gm-close").focus({ preventScroll: true });
+  loadSummary(id).then(() => renderGameModal());
+}
+
+function closeGameModal({ fromPop = false } = {}) {
+  if (!modalState.open) return;
+  const modal = $("game-modal");
+  modalState.open = false;
+  if (modal.open) modal.close();
+  document.documentElement.classList.remove("modal-open");
+  if (modalState.pushed && !fromPop) {
+    modalState.pushed = false;
+    history.back();
+  } else {
+    modalState.pushed = false;
+  }
+  const opener = modalState.opener;
+  modalState.opener = null;
+  if (opener && document.contains(opener)) opener.focus({ preventScroll: true });
+}
+
 // ---------------------------------------------------------------- app
 
 const isBrowser = typeof document !== "undefined" && typeof window !== "undefined";
@@ -521,7 +1003,6 @@ const state = {
   day: null,
   followToday: true,
   upcomingNuggets: false,
-  expanded: new Set(),
   days: new Map(), // ymd -> { games, fetchedAt, stale }
   upcoming: null, // { days: { ymd: {games, fetchedAt} }, failed: [ymd] }
   nuggets: null, // { games, fetchedAt }
@@ -612,7 +1093,7 @@ function renderScores() {
   if (!entry.games.length) {
     box.innerHTML = `<p class="placeholder card">No NBA games ${ymd === today ? "today" : `on ${shortDayFmt.format(ymdAsUtcNoon(ymd))}`}.</p>`;
   } else {
-    box.innerHTML = entry.games.map((g) => scoreCardHtml(g, state.expanded.has(g.id))).join("");
+    box.innerHTML = entry.games.map((g) => scoreCardHtml(g)).join("");
   }
   const when = formatUpdated(entry.fetchedAt);
   if (entry.stale) {
@@ -745,7 +1226,9 @@ function currentGamesForRefresh() {
 
 function scheduleNext() {
   clearTimeout(state.timer);
-  const ms = hasLive(currentGamesForRefresh()) ? LIVE_REFRESH_MS : IDLE_REFRESH_MS;
+  const openGame = modalState.open ? findGameById(modalState.id) || modalState.game : null;
+  const live = hasLive(currentGamesForRefresh()) || openGame?.state === "in" || (modalState.open && currentSummaryEntry()?.summary?.state === "in");
+  const ms = live ? LIVE_REFRESH_MS : IDLE_REFRESH_MS;
   state.timer = setTimeout(() => refresh(), ms);
 }
 
@@ -766,6 +1249,10 @@ async function refresh() {
       await loadUpcoming();
     }
     render();
+    if (modalState.open && modalState.id) {
+      await loadSummary(modalState.id);
+      renderGameModal();
+    }
   } finally {
     state.busy = false;
     btn?.classList.remove("busy");
@@ -817,15 +1304,35 @@ function boot() {
   $("games").addEventListener("click", (e) => {
     const btn = e.target.closest(".game-main");
     if (!btn) return;
-    const id = btn.closest(".game").dataset.id;
-    if (state.expanded.has(id)) state.expanded.delete(id);
-    else state.expanded.add(id);
-    renderScores();
+    openGameModal(btn.closest(".game").dataset.id, btn);
+  });
+  $("upcoming").addEventListener("click", (e) => {
+    const btn = e.target.closest(".up-open");
+    if (!btn) return;
+    openGameModal(btn.closest(".up-row").dataset.id, btn);
+  });
+  const modal = $("game-modal");
+  $("gm-close").addEventListener("click", () => closeGameModal());
+  modal.addEventListener("click", (e) => {
+    // Click on the backdrop (outside the panel) closes.
+    if (e.target === modal) closeGameModal();
+  });
+  modal.addEventListener("cancel", (e) => {
+    // Esc key: let the dialog close, then clean up our state.
+    e.preventDefault();
+    closeGameModal();
+  });
+  modal.addEventListener("close", () => {
+    if (modalState.open) closeGameModal();
   });
   window.addEventListener("hashchange", () => {
     readHash();
     render();
     refresh();
+  });
+  window.addEventListener("popstate", () => {
+    // Back button closes the game panel instead of leaving the page.
+    if (modalState.open) closeGameModal({ fromPop: true });
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") refresh();
