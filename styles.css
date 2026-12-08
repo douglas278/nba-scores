@@ -142,13 +142,12 @@ html, body {
 }
 .top .top-inner, .top .tabs { position: relative; }
 .top h1 { color: var(--hero-text); text-shadow: var(--hero-shadow); }
-.top .updated { color: var(--hero-muted); text-shadow: var(--hero-shadow); }
 /* Tabs keep the page background; the mountains fill only the hero area above them. */
 .hero {
   position: relative;
   overflow: hidden;
   isolation: isolate;
-  min-height: 10.5rem;
+  min-height: 6.5rem;
   display: flex;
   align-items: center;
 }
@@ -157,16 +156,11 @@ html, body {
   background: var(--bg);
   border-top: 1px solid color-mix(in srgb, var(--mt-edge) 35%, transparent);
 }
-.top .refresh {
-  background: color-mix(in srgb, var(--surface) 82%, transparent);
-  border-color: color-mix(in srgb, var(--border) 70%, transparent);
-}
-.top-inner { padding-top: 1.3rem; padding-bottom: 0.7rem; }
 
 .top-inner {
   max-width: var(--max);
   margin: 0 auto;
-  padding: 0.9rem 1.25rem 0.5rem;
+  padding: 0.6rem 1.25rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -180,11 +174,6 @@ h1 {
   letter-spacing: -0.02em;
 }
 
-.updated {
-  margin: 0.15rem 0 0;
-  color: var(--muted);
-  font-size: 0.9rem;
-}
 
 .btn {
   display: inline-flex;
@@ -207,8 +196,6 @@ h1 {
   outline-offset: 2px;
 }
 .btn:disabled { opacity: 0.55; cursor: default; }
-.refresh.busy svg { animation: spin 0.9s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
 
 .icon-btn { padding: 0.45rem; width: 2.5rem; height: 2.5rem; }
 
@@ -582,8 +569,6 @@ a:hover { text-decoration: underline; }
   .top-inner { padding: 0.8rem 1rem 0.4rem; }
   .tabs { padding: 0 1rem; }
   main { padding-left: 1rem; padding-right: 1rem; }
-  .refresh-label { display: none; }
-  .refresh { padding: 0.5rem; width: 2.5rem; height: 2.5rem; }
   .games { grid-template-columns: 1fr; }
   .game-main { padding-left: 1rem; }
   .day-label { font-size: 1rem; }
@@ -890,14 +875,75 @@ html.modal-open, html.modal-open body { overflow: hidden; }
 
 main { padding-bottom: 2rem; }
 @media (max-width: 520px) {
-  .top-inner { padding-top: 1rem; padding-bottom: 0.5rem; }
-  .top h1 { font-size: 1.25rem; }
+  .top-inner { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+  .top h1 { font-size: 1.2rem; }
 }
 
 @media (max-width: 760px) {
-  .hero { min-height: 8.75rem; }
+  .hero { min-height: 5.25rem; }
 }
 @media (max-width: 380px) {
-  .hero { min-height: 8rem; }
-  .top h1 { font-size: 1.15rem; }
+  .hero { min-height: 4.75rem; }
+  .top h1 { font-size: 1.1rem; }
+}
+
+/* Conference standings */
+.st-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; align-items: start; max-width: 52rem; }
+.st-name-short { display: none; }
+.st-conf { padding: 0.6rem 0 0.25rem; overflow: hidden; }
+.st-conf-title { margin: 0 0 0.4rem; padding: 0 0.9rem; font-size: 1.05rem; }
+.st-conf .scroll { border: 0; border-radius: 0; }
+.st-table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 0.92rem; font-variant-numeric: tabular-nums; }
+.st-table th, .st-table td { padding: 0.45rem 0.5rem; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--border); }
+.st-table thead th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.03em; }
+.st-table tbody tr:last-child > * { border-bottom: 0; }
+.st-table .st-seed { width: 1.8rem; padding-left: 0.8rem; padding-right: 0.3rem; text-align: right; color: var(--muted); }
+.st-table .st-team { text-align: left; font-weight: 600; padding-left: 0.4rem; }
+.st-team-link { display: inline-flex; align-items: center; gap: 0.45rem; }
+.st-team-link .logo { width: 1.6rem; height: 1.6rem; flex: none; }
+.st-team-link .logo img { width: 100%; height: 100%; object-fit: contain; }
+.st-row.nuggets > * { background: var(--nug-bg); }
+@media (max-width: 520px) {
+  .st-table { font-size: 0.86rem; }
+  .st-table th, .st-table td { padding: 0.4rem 0.3rem; }
+  .st-table .st-seed { padding-left: 0.5rem; padding-right: 0.2rem; }
+  .st-team-link .logo { width: 1.35rem; height: 1.35rem; }
+  .st-name-full { display: none; }
+  .st-name-short { display: inline; }
+}
+/* Narrow phones: the extra columns scroll sideways; seed and team stay put. */
+@media (max-width: 420px) {
+  .st-table .st-seed, .st-table .st-team { position: sticky; z-index: 1; background: var(--surface); }
+  .st-table .st-seed { left: 0; }
+  .st-table .st-team { left: 1.9rem; box-shadow: 1px 0 0 var(--border); }
+  .st-row.nuggets .st-seed, .st-row.nuggets .st-team { background: linear-gradient(0deg, var(--nug-bg), var(--nug-bg)), var(--surface); }
+}
+
+/* Clickable player names and chips (Transactions, News) */
+.player-link { cursor: pointer; text-decoration: underline; text-decoration-style: dotted; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.player-link:hover { text-decoration-style: solid; color: var(--accent); }
+.news-players { display: flex; flex-wrap: wrap; gap: 0.3rem 0.35rem; margin-top: 0.15rem; }
+.news-player {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+.news-player:hover { border-color: var(--accent); }
+
+/* Five tabs: tighten them on phones so they all fit without scrolling. */
+@media (max-width: 480px) {
+  .tabs { padding-left: 0.4rem; padding-right: 0.4rem; }
+  .tabs-inner { gap: 0; }
+  .tab { font-size: 0.86rem; padding-left: 0.4rem; padding-right: 0.4rem; }
+}
+@media (max-width: 380px) {
+  .tabs { padding-left: 0.2rem; padding-right: 0.2rem; }
+  .tab { font-size: 0.8rem; padding-left: 0.25rem; padding-right: 0.25rem; }
 }

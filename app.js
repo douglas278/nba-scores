@@ -17,9 +17,6 @@ const TRANSACTION_MAX_PAGES = 10;
 // Upcoming: ESPN's scoreboard accepts a whole month (dates=YYYYMM); limit=1000 lifts its
 // default 100-event cap so a full month comes back in one request.
 const UPCOMING_MAX_MONTHS = 10; // safety stop; the NBA season spans about 7 months
-export const LIVE_REFRESH_MS = 30 * 1000;
-export const IDLE_REFRESH_MS = 5 * 60 * 1000;
-export const NEWS_REFRESH_MS = 12 * 60 * 1000;
 export const CACHE_PREFIX = "nba-scores:v1:";
 
 const LOGO_BASE = "https://a.espncdn.com/i/teamlogos/nba";
@@ -74,13 +71,6 @@ export function formatTipMT(iso) {
   return `${timeFmt.format(d)} MT`;
 }
 
-export function formatUpdated(ms) {
-  if (!ms) return "";
-  const d = new Date(ms);
-  const sameDay = denverYmd(d) === denverYmd(new Date());
-  const t = timeFmt.format(d);
-  return sameDay ? `${t} MT` : `${shortDayFmt.format(ymdAsUtcNoon(denverYmd(d)))}, ${t} MT`;
-}
 
 // ---------------------------------------------------------------- parsing
 
@@ -578,6 +568,24 @@ function newsTeamInfos(a) {
   return out;
 }
 
+// Athletes ESPN tags on a story (category type "athlete" with an athleteId).
+function newsAthletes(a) {
+  const out = [];
+  const seen = new Set();
+  for (const c of a?.categories || []) {
+    if (c?.type !== "athlete") continue;
+    // Only NBA players (uid "s:40~l:46~a:<id>"). ESPN also tags college prospects, football
+    // and media personalities, whose ids don't open in the NBA player panel.
+    if (!/^s:40~l:46~a:\d+$/.test(String(c.uid || ""))) continue;
+    const id = String(c.athleteId ?? c.athlete?.id ?? "");
+    const name = String(c.description || c.athlete?.description || "").trim();
+    if (!/^\d+$/.test(id) || !name || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name });
+  }
+  return out;
+}
+
 function newsImage(a) {
   const imgs = Array.isArray(a?.images) ? a.images.filter((i) => typeof i?.url === "string" && /^https:\/\//.test(i.url)) : [];
   if (!imgs.length) return "";
@@ -612,6 +620,7 @@ export function parseNews(json) {
       byline: typeof a?.byline === "string" ? a.byline.trim() : "",
       teams,
       teamInfos: newsTeamInfos(a),
+      athletes: newsAthletes(a),
     };
     // Tagged with the Nuggets and no more than a couple of other NBA teams, or it says
     // "Nuggets"/"Denver". A passing mention of Jokic in a league-wide story doesn't count.
@@ -717,7 +726,7 @@ export function readCache(key, storage = storageOrNull()) {
     const raw = storage.getItem(CACHE_PREFIX + key);
     if (!raw) return null;
     const data = JSON.parse(raw);
-    return data && (Array.isArray(data.games) || data.summary || Array.isArray(data.items) || data.data || data.months) ? data : null;
+    return data && (Array.isArray(data.games) || data.summary || Array.isArray(data.items) || data.data || data.months || Array.isArray(data.conferences)) ? data : null;
   } catch {
     return null;
   }
@@ -1058,6 +1067,254 @@ export function modalHeaderHtml(g, sum) {
 }
 
 
+// ---------------------------------------------------------------- player links in Transactions and News
+//
+// Player name -> athlete id directory, built from the 30 team rosters plus athlete tags on
+// news stories, plus ESPN player search for transaction names not found there. Names are
+// matched only when they resolve to exactly one athlete id.
+export const PLAYER_SEARCH_URL = "https://site.web.api.espn.com/apis/common/v3/search";
+const NBA_TEAM_IDS = Array.from({ length: 30 }, (_, i) => String(i + 1));
+
+export function foldName(s) {
+  return String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[’`]/g, "'")
+    .toLowerCase()
+    .replace(/\./g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+const NAME_SUFFIX = /\s+(jr|sr|ii|iii|iv|v)$/;
+export function nameKeys(name) {
+  const f = foldName(name);
+  if (!f) return [];
+  const bare = f.replace(NAME_SUFFIX, "");
+  return bare && bare !== f ? [f, bare] : [f];
+}
+
+// key -> Set(ids). Entries with more than one id are ambiguous and never linked.
+const playerDir = new Map();
+const searchedNames = new Map(); // folded candidate -> id or "" (searched, no confident match)
+let playerDirLoaded = false;
+let playerDirPromise = null;
+
+function addPlayerName(name, id) {
+  const pid = String(id ?? "");
+  if (!/^\d+$/.test(pid) || !name) return;
+  for (const k of nameKeys(name)) {
+    if (!playerDir.has(k)) playerDir.set(k, new Set());
+    playerDir.get(k).add(pid);
+  }
+}
+
+function lookupPlayer(name) {
+  for (const k of nameKeys(name)) {
+    const ids = playerDir.get(k);
+    if (ids && ids.size === 1) return [...ids][0];
+    if (ids && ids.size > 1) return "";
+  }
+  const s = searchedNames.get(foldName(name));
+  return s || "";
+}
+
+function restorePlayerDir() {
+  if (playerDirLoaded) return;
+  playerDirLoaded = true;
+  const cached = readCache("playerDir");
+  if (cached?.data) {
+    for (const [name, id] of Object.entries(cached.data.names || {})) addPlayerName(name, id);
+    for (const [k, id] of Object.entries(cached.data.searched || {})) searchedNames.set(k, id);
+  }
+}
+
+function savePlayerDir() {
+  const names = {};
+  for (const [k, ids] of playerDir) if (ids.size === 1) names[k] = [...ids][0];
+  writeCache("playerDir", { data: { names, searched: Object.fromEntries(searchedNames) }, fetchedAt: Date.now() });
+}
+
+// Rosters of all 30 teams (about 7-8 KB gzipped each). Once per page load.
+function loadPlayerDirectory() {
+  restorePlayerDir();
+  if (playerDirPromise) return playerDirPromise;
+  playerDirPromise = Promise.all(
+    NBA_TEAM_IDS.map(async (id) => {
+      try {
+        const json = await fetchJson(`${ROSTER_URL}/${id}/roster`);
+        for (const a of json?.athletes || []) addPlayerName(a?.displayName || a?.fullName, a?.id);
+      } catch {
+        /* keep what we have */
+      }
+    }),
+  ).then(() => savePlayerDir());
+  return playerDirPromise;
+}
+
+const POS_RE = "(?:PG|SG|SF|PF|G|F|C|G-F|F-G|F-C|C-F)";
+const NAME_WORD = "(?:[A-ZÀ-Ž][\\wÀ-ž'’.\\-]*|[A-Z]\\.)";
+const TX_NAME_RE = new RegExp(`\\b${POS_RE}s?\\.?\\s+(${NAME_WORD}(?:\\s+${NAME_WORD}){1,3})`, "g");
+const SUFFIX_TOKEN = /^(jr|sr|ii|iii|iv|v)\.?$/i;
+
+// Player names in a transaction description: words after a position (G, F, C, SG...).
+export function transactionNameCandidates(desc) {
+  const out = [];
+  for (const m of String(desc || "").matchAll(TX_NAME_RE)) {
+    const toks = m[1].split(/\s+/);
+    const name = [];
+    for (const tk of toks) {
+      if (SUFFIX_TOKEN.test(tk)) {
+        if (name.length) name.push(tk.replace(/\.$/, ""));
+        break;
+      }
+      if (tk.endsWith(".") && !/^([A-Z]\.)+$/.test(tk)) {
+        name.push(tk.slice(0, -1));
+        break;
+      }
+      if (/['’]s$/.test(tk)) {
+        name.push(tk.slice(0, -2));
+        break;
+      }
+      name.push(tk);
+    }
+    if (name.length >= 2) out.push(name.join(" "));
+  }
+  return out;
+}
+
+async function searchPlayerId(name) {
+  const json = await fetchJson(`${PLAYER_SEARCH_URL}?limit=5&type=player&query=${encodeURIComponent(name)}`);
+  const items = (json?.items || []).filter((i) => i?.league === "nba" && i?.id);
+  const keys = new Set(nameKeys(name));
+  const ids = new Set();
+  for (const i of items) if (nameKeys(i.displayName).some((k) => keys.has(k))) ids.add(String(i.id));
+  return ids.size === 1 ? [...ids][0] : "";
+}
+
+// Looks up transaction names that the roster/news directory doesn't know. Results are cached
+// (including "no confident match") so each name is searched at most once per browser.
+async function resolveTransactionPlayers(items) {
+  restorePlayerDir();
+  const todo = new Set();
+  for (const tx of items || []) {
+    for (const n of transactionNameCandidates(tx.description)) {
+      if (lookupPlayer(n)) continue;
+      const k = foldName(n);
+      if (searchedNames.has(k)) continue;
+      todo.add(n);
+    }
+  }
+  const queue = [...todo];
+  if (!queue.length) return false;
+  let changed = false;
+  const worker = async () => {
+    while (queue.length) {
+      const n = queue.shift();
+      try {
+        const id = await searchPlayerId(n);
+        searchedNames.set(foldName(n), id);
+        if (id) {
+          addPlayerName(n, id);
+          changed = true;
+        }
+      } catch {
+        /* try again next time the tab is opened */
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 5 }, worker));
+  savePlayerDir();
+  return changed;
+}
+
+const isNameChar = (ch) => Boolean(ch) && /[\p{L}\p{N}'’.\-]/u.test(ch);
+
+// Finds known player names in free text. Longest match wins; returns [{start, end, id}] in
+// original-string offsets (folding keeps the length for accents? no) -- see below.
+export function findPlayerMentions(text, players) {
+  const src = String(text || "");
+  // Fold per character so offsets line up with the source.
+  let folded = "";
+  const map = []; // map[k] = source index of folded[k]
+  const mapEnd = []; // mapEnd[k] = source index just after folded[k]
+  for (let i = 0; i < src.length; i++) {
+    // Keep spaces (foldName trims them); drop periods and accents.
+    const f = /\s/.test(src[i]) ? " " : foldName(src[i]);
+    for (const ch of f) {
+      folded += ch;
+      map.push(i);
+      mapEnd.push(i + 1);
+    }
+  }
+  const keys = [];
+  for (const p of players) {
+    for (const k of p.keys) keys.push({ k, id: p.id });
+  }
+  keys.sort((a, b) => b.k.length - a.k.length);
+  const hits = [];
+  let i = 0;
+  while (i < folded.length) {
+    if (isNameChar(folded[i - 1]) || !/\p{L}/u.test(folded[i])) {
+      i++;
+      continue;
+    }
+    let found = null;
+    for (const { k, id } of keys) {
+      if (!folded.startsWith(k, i)) continue;
+      let end = i + k.length;
+      // Allow a possessive "'s" right after the name.
+      const after = folded.slice(end, end + 2);
+      if (isNameChar(folded[end]) && after !== "'s") continue;
+      if (after === "'s" && isNameChar(folded[end + 2])) continue;
+      found = { start: map[i], end: mapEnd[end - 1], id };
+      break;
+    }
+    if (found) {
+      hits.push(found);
+      i += 1;
+      while (i < folded.length && map[i] < found.end) i++;
+    } else {
+      i++;
+    }
+  }
+  return hits;
+}
+
+function playerSpan(text, id, name) {
+  return `<span class="entity-link player-link"${playerAttrs(id, name)}>${esc(text)}</span>`;
+}
+
+// Escapes text and wraps known player mentions in clickable spans.
+export function linkPlayersInText(text, players) {
+  const src = String(text || "");
+  const hits = findPlayerMentions(src, players);
+  let out = "";
+  let pos = 0;
+  for (const h of hits) {
+    out += esc(src.slice(pos, h.start));
+    out += playerSpan(src.slice(h.start, h.end), h.id, src.slice(h.start, h.end));
+    pos = h.end;
+  }
+  return out + esc(src.slice(pos));
+}
+
+function directoryPlayers() {
+  restorePlayerDir();
+  const byId = new Map();
+  for (const [k, ids] of playerDir) {
+    if (ids.size !== 1) continue;
+    const id = [...ids][0];
+    if (!byId.has(id)) byId.set(id, { id, keys: new Set() });
+    byId.get(id).keys.add(k);
+  }
+  for (const [k, id] of searchedNames) {
+    if (!id) continue;
+    if (!byId.has(id)) byId.set(id, { id, keys: new Set() });
+    byId.get(id).keys.add(k);
+  }
+  return [...byId.values()].map((p) => ({ id: p.id, keys: [...p.keys] }));
+}
+
 // ---------------------------------------------------------------- game modal state
 
 function txTeamHtml(team) {
@@ -1068,7 +1325,7 @@ function txTeamHtml(team) {
 export function transactionRowHtml(tx) {
   return `<li class="tx-row card${tx.nuggets ? " nuggets" : ""}">
     ${txTeamHtml(tx.team)}
-    <p class="tx-desc">${esc(tx.description)}</p>
+    <p class="tx-desc">${linkPlayersInText(tx.description, directoryPlayers())}</p>
     ${tx.nuggets ? `<span class="badge">Nuggets</span>` : ""}
   </li>`;
 }
@@ -1106,12 +1363,23 @@ export function newsItemHtml(a, nowMs = Date.now(), { showBadge = true } = {}) {
   const teamChips = infos.length && infos.length <= 3
     ? infos.map((t) => `<span class="news-team entity-link"${teamAttrs(t)}>${logoHtml(t)}<span>${esc(t.abbr)}</span></span>`).join("")
     : "";
+  // Players ESPN tags on the story: link their names in the headline/description, and list the
+  // ones not named there as clickable chips.
+  const athletes = Array.isArray(a.athletes) ? a.athletes : [];
+  const players = athletes.map((p) => ({ id: p.id, keys: nameKeys(p.name) }));
+  const text = `${a.headline} ${a.description || ""}`;
+  const mentioned = new Set(findPlayerMentions(text, players).map((h) => h.id));
+  const chipAthletes = athletes.filter((p) => !mentioned.has(p.id));
+  const playerChips = chipAthletes.length
+    ? `<span class="news-players" aria-label="Players in this story">${chipAthletes.map((p) => `<span class="news-player entity-link"${playerAttrs(p.id, p.name)}>${esc(p.name)}</span>`).join("")}</span>`
+    : "";
   return `<article class="news-item card${a.nuggets ? " nuggets" : ""}">
     <${tag} class="news-link"${attrs}>
       <span class="news-text">
-        <span class="news-headline">${esc(a.headline)}${a.link ? `&nbsp;<span class="news-ext" aria-hidden="true">↗</span>` : ""}</span>
-        ${a.description ? `<span class="news-desc">${esc(a.description)}</span>` : ""}
+        <span class="news-headline">${linkPlayersInText(a.headline, players)}${a.link ? `&nbsp;<span class="news-ext" aria-hidden="true">↗</span>` : ""}</span>
+        ${a.description ? `<span class="news-desc">${linkPlayersInText(a.description, players)}</span>` : ""}
         <span class="news-meta">${newsTimeHtml(a, nowMs)}${meta}${teamChips}${a.nuggets && showBadge ? ` <span class="badge">Nuggets</span>` : ""}</span>
+        ${playerChips}
       </span>
       ${thumb}
     </${tag}>
@@ -1224,6 +1492,82 @@ export function parseStandings(json) {
     }
   }
   return { ok: true, teams };
+}
+
+// Conference standings for the Standings tab: ESPN's default standings response groups
+// teams by conference (Eastern, Western) with no divisions. Teams are sorted by conference seed.
+export function parseConferenceStandings(json) {
+  if (!json || !Array.isArray(json.children)) return { ok: false, conferences: [] };
+  const conferences = [];
+  for (const conf of json.children) {
+    const entries = conf?.standings?.entries || [];
+    const teams = [];
+    for (const e of entries) {
+      const t = e?.team || {};
+      const id = String(t.id ?? "");
+      if (!id) continue;
+      teams.push({
+        id,
+        abbr: t.abbreviation || "",
+        name: t.displayName || t.shortDisplayName || "",
+        short: t.shortDisplayName || t.name || "",
+        logo: logoFor(t, false),
+        logoDark: logoFor(t, true),
+        seed: standingStat(e, "playoffSeed"),
+        wins: standingStat(e, "wins"),
+        losses: standingStat(e, "losses"),
+        pct: standingStat(e, "winPercent"),
+        gb: standingStat(e, "gamesBehind"),
+        home: standingStat(e, "Home"),
+        road: standingStat(e, "Road"),
+        l10: standingStat(e, "Last Ten Games"),
+        streak: standingStat(e, "streak"),
+      });
+    }
+    teams.sort((a, b) => (Number(a.seed) || 99) - (Number(b.seed) || 99));
+    if (teams.length) conferences.push({ name: conf.name || conf.abbreviation || "", abbr: conf.abbreviation || "", teams });
+  }
+  return { ok: conferences.length > 0, conferences, season: json.season?.displayName || "" };
+}
+
+export async function fetchConferenceStandings() {
+  const parsed = parseConferenceStandings(await fetchJson(STANDINGS_URL));
+  if (!parsed.ok) throw new Error("Unexpected data");
+  return parsed;
+}
+
+function standingsTableHtml(conf) {
+  const rows = conf.teams
+    .map((t) => {
+      const nug = t.id === NUGGETS_ID ? " nuggets" : "";
+      return `<tr class="st-row${nug}">
+        <td class="st-seed">${esc(t.seed || "–")}</td>
+        <th scope="row" class="st-team"><span class="st-team-link entity-link"${teamAttrs(t)}>${logoHtml(t)}<span class="st-name-full">${esc(t.name)}</span><span class="st-name-short">${esc(t.short)}</span></span></th>
+        <td>${esc(t.wins)}</td>
+        <td>${esc(t.losses)}</td>
+        <td>${esc(t.pct)}</td>
+        <td>${esc(t.gb === "-" ? "–" : t.gb)}</td>
+        <td class="st-extra">${esc(t.home)}</td>
+        <td class="st-extra">${esc(t.road)}</td>
+        <td class="st-extra">${esc(t.l10)}</td>
+        <td class="st-extra">${esc(t.streak)}</td>
+      </tr>`;
+    })
+    .join("");
+  return `<section class="st-conf card">
+    <h3 class="st-conf-title">${esc(conf.name)}</h3>
+    <div class="scroll" tabindex="0" role="region" aria-label="${esc(conf.name)} standings">
+      <table class="st-table">
+        <thead><tr>
+          <th scope="col" class="st-seed" title="Conference seed">#</th>
+          <th scope="col" class="st-team">Team</th>
+          <th scope="col">W</th><th scope="col">L</th><th scope="col">PCT</th><th scope="col">GB</th>
+          <th scope="col" class="st-extra">Home</th><th scope="col" class="st-extra">Away</th><th scope="col" class="st-extra">L10</th><th scope="col" class="st-extra">Strk</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  </section>`;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -1443,19 +1787,14 @@ function renderGameModal() {
   const parts = [];
   parts.push(modalHeaderHtml(g, sum));
 
-  const statusBits = [];
-  if (entry?.fetchedAt) {
-    statusBits.push(`${entry.stale ? "Last updated" : "Updated"} ${formatUpdated(entry.fetchedAt)}`);
-  }
-  if (entry?.stale) statusBits.push("Refresh failed or returned no data. Still showing the last good stats.");
-  if (statusBits.length) parts.push(`<p class="gm-updated${entry?.stale ? " stale" : ""}">${esc(statusBits.join(" · "))}</p>`);
+  if (entry?.stale) parts.push(`<p class="gm-updated stale">Couldn't load the latest stats. Still showing the last good stats.</p>`);
 
   // Leaders (existing view) at the top.
   if (g) parts.push(`<section class="gm-leaders card">${leadersHtml(g)}</section>`);
 
   if (!sum) {
     if (summaryInflight.has(modalState.id)) parts.push(`<p class="placeholder card">Loading box score…</p>`);
-    else parts.push(`<p class="placeholder card">Couldn't load the box score. It will retry on the next refresh.</p>`);
+    else parts.push(`<p class="placeholder card">Couldn't load the box score.</p>`);
   } else {
     const away = sum.away?.abbr || sum.away?.id ? sum.away : g?.away || sum.away;
     const home = sum.home?.abbr || sum.home?.id ? sum.home : g?.home || sum.home;
@@ -1579,13 +1918,8 @@ function headshotHtml(src, name) {
 }
 
 function entityStatusHtml(entries) {
-  const bits = [];
-  const withData = entries.filter((x) => x?.fetchedAt);
-  const at = Math.max(0, ...withData.map((x) => x.fetchedAt));
   const stale = entries.some((x) => x?.stale && x?.data);
-  if (at) bits.push(`${stale ? "Last updated" : "Updated"} ${formatUpdated(at)}`);
-  if (stale) bits.push("Refresh failed. Still showing the last good data.");
-  return bits.length ? `<p class="gm-updated${stale ? " stale" : ""}">${esc(bits.join(" · "))}</p>` : "";
+  return stale ? `<p class="gm-updated stale">Couldn't load the latest data. Still showing the last good data.</p>` : "";
 }
 
 function teamPanelHtml(e) {
@@ -1797,17 +2131,13 @@ const state = {
   newsNuggets: false,
   news: null, // { items, fetchedAt, stale }
   newsTeam: null, // same shape, ESPN's Nuggets news feed
-  timer: null,
+  standings: null, // { conferences, season, fetchedAt, stale }
   busy: false,
+  reloadPending: false,
 };
 
 function $(id) {
   return document.getElementById(id);
-}
-
-function setUpdated(text) {
-  const el = $("updated");
-  if (el) el.textContent = text;
 }
 
 function setStatus(text) {
@@ -1826,6 +2156,8 @@ function readHash() {
   } else if (view === "news" || view === "news-nuggets") {
     state.view = "news";
     state.newsNuggets = view === "news-nuggets";
+  } else if (view === "standings") {
+    state.view = "standings";
   } else if (view === "transactions" || view === "transactions-nuggets") {
     state.view = "transactions";
     state.transactionsNuggets = view === "transactions-nuggets";
@@ -1843,6 +2175,7 @@ function writeHash() {
   if (state.view === "upcoming") h = state.upcomingNuggets ? "#nuggets" : "#upcoming";
   else if (state.view === "transactions") h = state.transactionsNuggets ? "#transactions-nuggets" : "#transactions";
   else if (state.view === "news") h = state.newsNuggets ? "#news-nuggets" : "#news";
+  else if (state.view === "standings") h = "#standings";
   else if (!state.followToday) h = `#scores/${state.day}`;
   if (location.hash !== h) history.replaceState(null, "", h);
 }
@@ -1886,7 +2219,6 @@ function renderScores() {
   const entry = getDayEntry(ymd);
   if (!entry) {
     box.innerHTML = `<p class="placeholder card">Loading scores…</p>`;
-    setUpdated("Loading…");
     return;
   }
   if (!entry.games.length) {
@@ -1894,12 +2226,9 @@ function renderScores() {
   } else {
     box.innerHTML = entry.games.map((g) => scoreCardHtml(g)).join("");
   }
-  const when = formatUpdated(entry.fetchedAt);
   if (entry.stale) {
-    setUpdated(`Last updated ${when}`);
-    setStatus(`Refresh failed or returned no data. Still showing the scores from ${when}.`);
+    setStatus(`Couldn't load the latest scores. Still showing the last good data.`);
   } else {
-    setUpdated(`Updated ${when}`);
     setStatus("");
   }
 }
@@ -2019,7 +2348,7 @@ async function loadNuggets() {
 
 function renderUpcoming() {
   const today = denverYmd();
-  const box = $("upcoming");
+  const box = $("upcoming-list");
   const nug = state.upcomingNuggets;
   $("filter-all").setAttribute("aria-pressed", nug ? "false" : "true");
   $("filter-nuggets").setAttribute("aria-pressed", nug ? "true" : "false");
@@ -2031,7 +2360,6 @@ function renderUpcoming() {
     $("upcoming-caption").textContent = "Remaining 2026-27 games, with every broadcast ESPN lists. Times MT.";
     if (!entry) {
       box.innerHTML = `<p class="placeholder card">Loading Nuggets schedule…</p>`;
-      setUpdated("Loading…");
       return;
     }
     const games = entry.games.filter((g) => g.state !== "post" && g.day >= today);
@@ -2042,9 +2370,7 @@ function renderUpcoming() {
         .map(([d, gs]) => `<section class="day-group"><h3 class="day-group-title">${esc(shortDayLabel(d, today))}</h3>${gs.map((g) => upcomingRowHtml(g, { nuggetsView: true })).join("")}</section>`)
         .join("");
     }
-    const when = formatUpdated(entry.fetchedAt);
-    setUpdated(when ? `${entry.stale ? "Last updated" : "Updated"} ${when}` : "");
-    setStatus(entry.stale && !entry.missing ? `Refresh failed or returned no data. Still showing the schedule from ${when}.` : "");
+    setStatus(entry.stale && !entry.missing ? `Couldn't load the latest schedule. Still showing the last good data.` : "");
     return;
   }
 
@@ -2068,7 +2394,6 @@ function renderUpcoming() {
     : "All remaining scheduled games, grouped by day. All times MT.";
   if (!loaded.length) {
     box.innerHTML = `<p class="placeholder card">${up.failed.length ? "Couldn't load upcoming games." : "Loading upcoming games…"}</p>`;
-    setUpdated(up.failed.length ? "Couldn't load upcoming games" : "Loading…");
     setStatus("");
     return;
   }
@@ -2087,10 +2412,8 @@ function renderUpcoming() {
   }
   box.innerHTML = html;
   watchUpcomingSentinel();
-  const when = formatUpdated(up.fetchedAt);
   const staleMonths = loaded.filter((m) => up.months[m].stale).length;
-  setUpdated(when ? `${staleMonths ? "Last updated" : "Updated"} ${when}` : "");
-  setStatus(staleMonths ? `Refresh failed or returned no data. Still showing the schedule from ${when}.` : "");
+  setStatus(staleMonths ? `Couldn't load the latest schedule. Still showing the last good data.` : "");
 }
 
 async function loadTransactions() {
@@ -2107,11 +2430,21 @@ async function loadTransactions() {
     if (prev) state.transactions = { ...prev, stale: true };
     else state.transactions = { items: [], fetchedAt: 0, stale: true, missing: true };
   }
+  // Player links: rosters first, then ESPN player search for names not on a roster.
+  const items = state.transactions?.items || [];
+  loadPlayerDirectory()
+    .then(() => resolveTransactionPlayers(items))
+    .then((changed) => {
+    if ((changed || !state.txPlayersLinked) && state.view === "transactions") {
+      state.txPlayersLinked = true;
+      renderTransactions();
+    }
+  });
 }
 
 function renderTransactions() {
   const today = denverYmd();
-  const box = $("transactions");
+  const box = $("transactions-list");
   const nug = state.transactionsNuggets;
   $("tx-filter-all").setAttribute("aria-pressed", nug ? "false" : "true");
   $("tx-filter-nuggets").setAttribute("aria-pressed", nug ? "true" : "false");
@@ -2122,7 +2455,6 @@ function renderTransactions() {
   if (!entry) {
     $("tx-caption").textContent = "Trades, signings, waivers and assignments from ESPN, newest first.";
     box.innerHTML = `<p class="placeholder card">Loading transactions…</p>`;
-    setUpdated("Loading…");
     return;
   }
   const all = entry.items;
@@ -2139,9 +2471,7 @@ function renderTransactions() {
   } else {
     box.innerHTML = transactionsHtml(shown, today);
   }
-  const when = formatUpdated(entry.fetchedAt);
-  setUpdated(when ? `${entry.stale ? "Last updated" : "Updated"} ${when}` : "Couldn't load transactions");
-  setStatus(entry.stale && !entry.missing ? `Refresh failed or returned no data. Still showing the transactions from ${when}.` : "");
+  setStatus(entry.stale && !entry.missing ? `Couldn't load the latest transactions. Still showing the last good data.` : "");
 }
 
 // Each news list (league-wide, Nuggets feed) is cached separately under "news" / "news:nuggets".
@@ -2161,6 +2491,16 @@ async function loadNewsList(nuggets) {
     if (prev) state[slot] = { ...prev, stale: true };
     else state[slot] = { items: [], fetchedAt: 0, stale: true, missing: true };
   }
+  // Remember tagged athletes so Transactions can link those names too.
+  let added = false;
+  restorePlayerDir();
+  for (const a of state[slot]?.items || []) {
+    for (const p of a.athletes || []) {
+      addPlayerName(p.name, p.id);
+      added = true;
+    }
+  }
+  if (added) savePlayerDir();
 }
 
 function loadNews() {
@@ -2168,7 +2508,7 @@ function loadNews() {
 }
 
 function renderNews() {
-  const box = $("news");
+  const box = $("news-list");
   const nug = state.newsNuggets;
   $("news-filter-all").setAttribute("aria-pressed", nug ? "false" : "true");
   $("news-filter-nuggets").setAttribute("aria-pressed", nug ? "true" : "false");
@@ -2183,7 +2523,6 @@ function renderNews() {
   if (entry && !state[slot]) state[slot] = entry;
   if (!entry) {
     box.innerHTML = `<p class="placeholder card">Loading news…</p>`;
-    setUpdated("Loading…");
     return;
   }
   const items = nug ? entry.items.filter((a) => a.nuggets) : entry.items;
@@ -2193,9 +2532,38 @@ function renderNews() {
     const now = Date.now();
     box.innerHTML = `<div class="news-list">${items.map((a) => newsItemHtml(a, now, { showBadge: !nug })).join("")}</div>`;
   }
-  const when = formatUpdated(entry.fetchedAt);
-  setUpdated(when ? `${entry.stale ? "Last updated" : "Updated"} ${when}` : "Couldn't load news");
-  setStatus(entry.stale && !entry.missing ? `Refresh failed or returned no data. Still showing the news from ${when}.` : "");
+  setStatus(entry.stale && !entry.missing ? `Couldn't load the latest news. Still showing the last good data.` : "");
+}
+
+async function loadStandings() {
+  const prev = state.standings || readCache("confStandings");
+  try {
+    const data = await fetchConferenceStandings();
+    state.standings = { conferences: data.conferences, season: data.season, fetchedAt: Date.now(), stale: false };
+    writeCache("confStandings", state.standings);
+  } catch {
+    if (prev) state.standings = { ...prev, stale: true };
+    else state.standings = { conferences: [], fetchedAt: 0, stale: true, missing: true };
+  }
+}
+
+function renderStandings() {
+  const box = $("standings-list");
+  const entry = state.standings || readCache("confStandings");
+  if (entry && !state.standings) state.standings = entry;
+  $("standings-caption").textContent = `${entry?.season ? `${entry.season} ` : ""}Eastern and Western Conference standings from ESPN. Tap a team for its roster.`;
+  if (!entry) {
+    box.innerHTML = `<p class="placeholder card">Loading standings…</p>`;
+    setStatus("");
+    return;
+  }
+  if (!entry.conferences.length) {
+    box.innerHTML = `<p class="placeholder card">Couldn't load the standings.</p>`;
+    setStatus("");
+    return;
+  }
+  box.innerHTML = `<div class="st-grid">${entry.conferences.map(standingsTableHtml).join("")}</div>`;
+  setStatus(entry.stale ? "Couldn't load the latest standings. Still showing the last good data." : "");
 }
 
 function renderTabs() {
@@ -2217,6 +2585,7 @@ function renderTabs() {
   $("view-upcoming").hidden = state.view !== "upcoming";
   $("view-transactions").hidden = state.view !== "transactions";
   $("view-news").hidden = state.view !== "news";
+  $("view-standings").hidden = state.view !== "standings";
 }
 
 function render() {
@@ -2224,53 +2593,40 @@ function render() {
   if (state.view === "scores") renderScores();
   else if (state.view === "transactions") renderTransactions();
   else if (state.view === "news") renderNews();
+  else if (state.view === "standings") renderStandings();
   else renderUpcoming();
 }
 
-function currentGamesForRefresh() {
-  if (state.view === "scores") return getDayEntry(state.day)?.games || [];
-  if (state.upcomingNuggets) return state.nuggets?.games || [];
-  return Object.values(state.upcoming?.months || {}).flatMap((m) => m.games || []);
-}
-
-function scheduleNext() {
-  clearTimeout(state.timer);
-  const openGame = modalState.open ? findGameById(modalState.id) || modalState.game : null;
-  const live = hasLive(currentGamesForRefresh()) || openGame?.state === "in" || (modalState.open && currentSummaryEntry()?.summary?.state === "in");
-  const ms = state.view === "news" ? NEWS_REFRESH_MS : live ? LIVE_REFRESH_MS : IDLE_REFRESH_MS;
-  state.timer = setTimeout(() => refresh(), ms);
-}
-
-async function refresh() {
-  if (state.busy) return;
+// Loads the data for the current tab once (on page open, tab change, day change or
+// filter change). There is no timer: nothing re-polls on its own.
+async function loadCurrentView() {
+  if (state.busy) {
+    state.reloadPending = true;
+    return;
+  }
   state.busy = true;
-  const btn = $("refresh");
-  btn?.classList.add("busy");
-  btn?.setAttribute("disabled", "");
   try {
-    const today = denverYmd();
-    if (state.followToday && state.view === "scores") state.day = today;
-    if (state.view === "scores") {
-      await loadDay(state.day);
-    } else if (state.view === "transactions") {
-      await loadTransactions();
-    } else if (state.view === "news") {
-      await loadNews();
-    } else if (state.upcomingNuggets) {
-      await loadNuggets();
-    } else {
-      await loadUpcoming();
-    }
-    render();
-    if (modalState.open && modalState.id) {
-      await loadSummary(modalState.id);
-      renderGameModal();
-    }
+    do {
+      state.reloadPending = false;
+      const today = denverYmd();
+      if (state.followToday && state.view === "scores") state.day = today;
+      if (state.view === "scores") {
+        await loadDay(state.day);
+      } else if (state.view === "transactions") {
+        await loadTransactions();
+      } else if (state.view === "news") {
+        await loadNews();
+      } else if (state.view === "standings") {
+        await loadStandings();
+      } else if (state.upcomingNuggets) {
+        await loadNuggets();
+      } else {
+        await loadUpcoming();
+      }
+      render();
+    } while (state.reloadPending);
   } finally {
     state.busy = false;
-    btn?.classList.remove("busy");
-    btn?.removeAttribute("disabled");
-    scheduleNext();
   }
 }
 
@@ -2279,7 +2635,7 @@ function setView(view) {
   state.view = view;
   writeHash();
   render();
-  refresh();
+  loadCurrentView();
 }
 
 function setDay(ymd, { follow = false } = {}) {
@@ -2287,7 +2643,7 @@ function setDay(ymd, { follow = false } = {}) {
   state.followToday = follow || ymd === denverYmd();
   writeHash();
   render();
-  refresh();
+  loadCurrentView();
 }
 
 function boot() {
@@ -2295,7 +2651,6 @@ function boot() {
   readHash();
   pruneCache();
 
-  $("refresh").addEventListener("click", () => refresh());
   $("prev-day").addEventListener("click", () => setDay(addDays(state.day, -1)));
   $("next-day").addEventListener("click", () => setDay(addDays(state.day, 1)));
   $("today-btn").addEventListener("click", () => setDay(denverYmd(), { follow: true }));
@@ -2305,14 +2660,14 @@ function boot() {
     state.upcomingNuggets = false;
     writeHash();
     render();
-    refresh();
+    loadCurrentView();
   });
   $("filter-nuggets").addEventListener("click", () => {
     if (state.upcomingNuggets) return;
     state.upcomingNuggets = true;
     writeHash();
     render();
-    refresh();
+    loadCurrentView();
   });
   $("tx-filter-all").addEventListener("click", () => {
     if (!state.transactionsNuggets) return;
@@ -2331,21 +2686,21 @@ function boot() {
     state.newsNuggets = false;
     writeHash();
     render();
-    refresh();
+    loadCurrentView();
   });
   $("news-filter-nuggets").addEventListener("click", () => {
     if (state.newsNuggets) return;
     state.newsNuggets = true;
     writeHash();
     render();
-    refresh();
+    loadCurrentView();
   });
   $("games").addEventListener("click", (e) => {
     const btn = e.target.closest(".game-main");
     if (!btn) return;
     openGameModal(btn.closest(".game").dataset.id, btn);
   });
-  $("upcoming").addEventListener("click", (e) => {
+  $("upcoming-list").addEventListener("click", (e) => {
     if (e.target.closest("#upcoming-more")) {
       loadMoreUpcoming();
       return;
@@ -2371,7 +2726,7 @@ function boot() {
   window.addEventListener("hashchange", () => {
     readHash();
     render();
-    refresh();
+    loadCurrentView();
   });
   window.addEventListener("popstate", () => {
     // Back button closes the top panel (player over team over game) instead of leaving the page.
@@ -2414,12 +2769,9 @@ function boot() {
     e.stopPropagation();
     openEntityPanel(hit.kind, hit.id, hit.el);
   }, true);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") refresh();
-  });
 
   render(); // show cached data immediately
-  refresh();
+  loadCurrentView();
 }
 
 if (isBrowser) {

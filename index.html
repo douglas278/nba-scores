@@ -42,17 +42,7 @@
       <path class="range range-near" d="M0 322 L80 312 L150 320 L230 304 L310 316 L390 306 L470 318 L550 308 L630 320 L710 306 L790 318 L870 308 L950 320 L1030 306 L1110 318 L1190 308 L1270 320 L1350 308 L1440 318 L1440 340 L0 340 Z"/>
     </svg>
     <div class="top-inner">
-      <div>
-        <h1>Doug's cooler NBA site</h1>
-        <p id="updated" class="updated" aria-live="polite">Loading…</p>
-      </div>
-      <button type="button" id="refresh" class="btn refresh" aria-label="Refresh scores">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-          <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
-            d="M20 12a8 8 0 1 1-2.2-5.5M20 4v5h-5"/>
-        </svg>
-        <span class="refresh-label">Refresh</span>
-      </button>
+      <h1>Doug's cooler NBA site</h1>
     </div>
    </div>
     <nav class="tabs" aria-label="Views">
@@ -61,6 +51,7 @@
         <button type="button" role="tab" id="tab-upcoming" class="tab" data-view="upcoming" aria-controls="view-upcoming" aria-selected="false">Upcoming</button>
         <button type="button" role="tab" id="tab-transactions" class="tab" data-view="transactions" aria-controls="view-transactions" aria-selected="false">Transactions</button>
         <button type="button" role="tab" id="tab-news" class="tab" data-view="news" aria-controls="view-news" aria-selected="false">News</button>
+        <button type="button" role="tab" id="tab-standings" class="tab" data-view="standings" aria-controls="view-standings" aria-selected="false">Standings</button>
       </div>
     </nav>
   </header>
@@ -95,7 +86,7 @@
           <button type="button" id="filter-nuggets" class="seg" aria-pressed="false">Nuggets schedule</button>
         </div>
       </div>
-      <div id="upcoming">
+      <div id="upcoming-list">
         <p class="placeholder card">Loading upcoming games…</p>
       </div>
     </section>
@@ -111,7 +102,7 @@
           <button type="button" id="tx-filter-nuggets" class="seg" aria-pressed="false">Nuggets only</button>
         </div>
       </div>
-      <div id="transactions">
+      <div id="transactions-list">
         <p class="placeholder card">Loading transactions…</p>
       </div>
     </section>
@@ -127,8 +118,20 @@
           <button type="button" id="news-filter-nuggets" class="seg" aria-pressed="false">Nuggets only</button>
         </div>
       </div>
-      <div id="news">
+      <div id="news-list">
         <p class="placeholder card">Loading news…</p>
+      </div>
+    </section>
+
+    <section id="view-standings" role="tabpanel" aria-labelledby="tab-standings" hidden>
+      <div class="upcoming-head">
+        <div>
+          <h2 id="standings-label">Conference standings</h2>
+          <p id="standings-caption" class="caption">Eastern and Western Conference standings from ESPN.</p>
+        </div>
+      </div>
+      <div id="standings-list">
+        <p class="placeholder card">Loading standings…</p>
       </div>
     </section>
   </main>
