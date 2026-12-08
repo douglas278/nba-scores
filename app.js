@@ -7,12 +7,19 @@ export const SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/bas
 export const NUGGETS_SCHEDULE_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/7/schedule";
 export const SUMMARY_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary";
 export const TRANSACTIONS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/transactions";
-export const UPCOMING_DAYS = 7;
-export const TRANSACTION_DAYS = 7;
-const TRANSACTION_PAGE_SIZE = 200;
-const TRANSACTION_MAX_PAGES = 3;
+export const NEWS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/news";
+export const ROSTER_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams";
+export const STANDINGS_URL = "https://site.web.api.espn.com/apis/v2/sports/basketball/nba/standings";
+export const ATHLETE_URL = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes";
+// Transactions: one request with a big limit returns the whole feed (454 entries, back to January).
+const TRANSACTION_PAGE_SIZE = 1000;
+const TRANSACTION_MAX_PAGES = 10;
+// Upcoming: ESPN's scoreboard accepts a whole month (dates=YYYYMM); limit=1000 lifts its
+// default 100-event cap so a full month comes back in one request.
+const UPCOMING_MAX_MONTHS = 10; // safety stop; the NBA season spans about 7 months
 export const LIVE_REFRESH_MS = 30 * 1000;
 export const IDLE_REFRESH_MS = 5 * 60 * 1000;
+export const NEWS_REFRESH_MS = 12 * 60 * 1000;
 export const CACHE_PREFIX = "nba-scores:v1:";
 
 const LOGO_BASE = "https://a.espncdn.com/i/teamlogos/nba";
@@ -106,7 +113,7 @@ function parseLeaders(list) {
   for (const [key, names] of Object.entries(LEADER_KEYS)) {
     const cat = list.find((c) => names.includes(c?.name));
     const entries = (cat?.leaders || [])
-      .map((l) => ({ name: l?.athlete?.shortName || l?.athlete?.displayName || "", value: str(l?.displayValue) }))
+      .map((l) => ({ id: String(l?.athlete?.id ?? ""), name: l?.athlete?.shortName || l?.athlete?.displayName || "", value: str(l?.displayValue) }))
       .filter((l) => l.name);
     if (entries.length) {
       out[key] = entries;
@@ -355,6 +362,7 @@ function parsePlayerGroup(teamBlock) {
     return out;
   };
   const players = group.athletes.map((a) => ({
+    id: String(a?.athlete?.id ?? ""),
     name: a?.athlete?.shortName || a?.athlete?.displayName || "",
     fullName: a?.athlete?.displayName || "",
     pos: a?.athlete?.position?.abbreviation || "",
@@ -508,31 +516,150 @@ export function mergeTransactions(lists) {
     .map(([tx]) => tx);
 }
 
-// The last N days including today, in MT.
-export function transactionsInWindow(items, todayYmd, days = TRANSACTION_DAYS) {
-  const start = addDays(todayYmd, -(days - 1));
-  return items.filter((tx) => tx.day >= start && tx.day <= todayYmd);
-}
 
-// One page of 200 goes back several months, which is plenty for the last week and for
-// finding the Nuggets' most recent move. If it doesn't reach the start of the week
-// (very busy offseason), fetch more pages.
-export async function fetchTransactions({ todayYmd = denverYmd() } = {}) {
+// Fetches every page of the transactions feed (normally one page with limit=1000).
+export async function fetchTransactions() {
   const first = parseTransactions(await fetchJson(`${TRANSACTIONS_URL}?limit=${TRANSACTION_PAGE_SIZE}`));
   if (!first.ok) throw new Error("Unexpected data");
   const lists = [first.items];
-  const start = addDays(todayYmd, -(TRANSACTION_DAYS - 1));
-  const oldest = () => mergeTransactions(lists).at(-1)?.day || "";
   const pages = Math.min(first.pageCount, TRANSACTION_MAX_PAGES);
-  for (let page = 2; page <= pages && oldest() > start; page++) {
-    try {
-      const more = parseTransactions(await fetchJson(`${TRANSACTIONS_URL}?limit=${TRANSACTION_PAGE_SIZE}&page=${page}`));
-      if (more.ok) lists.push(more.items);
-    } catch {
-      break;
-    }
+  if (pages > 1) {
+    const rest = await Promise.allSettled(
+      Array.from({ length: pages - 1 }, (_, i) => fetchJson(`${TRANSACTIONS_URL}?limit=${TRANSACTION_PAGE_SIZE}&page=${i + 2}`).then(parseTransactions)),
+    );
+    for (const r of rest) if (r.status === "fulfilled" && r.value.ok) lists.push(r.value.items);
   }
-  return mergeTransactions(lists);
+  return { items: mergeTransactions(lists), complete: lists.length >= first.pageCount || lists.length >= TRANSACTION_MAX_PAGES };
+}
+
+// "YYYY-MM" month arithmetic.
+export function addMonths(ym, n) {
+  const [y, m] = ym.split("-").map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + n, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+export async function fetchMonth(ym) {
+  const json = await fetchJson(`${SCOREBOARD_URL}?dates=${ym.replace("-", "")}&limit=1000`, { timeoutMs: 20000 });
+  const parsed = parseScoreboard(json);
+  if (!parsed.ok) throw new Error("Unexpected data");
+  return parsed.games;
+}
+
+// ---------------------------------------------------------------- news
+
+const NEWS_LIMIT = 50;
+// ESPN's team news feed also tags league-wide roundups (power rankings, mock drafts) with
+// every team. Keep those in Nuggets only only if they actually mention the Nuggets.
+const NUGGETS_WORDS = /\b(Nuggets|Denver)\b/i;
+
+function newsTeams(a) {
+  const ids = new Set();
+  for (const c of a?.categories || []) {
+    if (c?.type !== "team") continue;
+    const id = c.team && typeof c.team === "object" ? c.team.id : c.teamId;
+    if (id != null) ids.add(String(id));
+  }
+  return [...ids];
+}
+
+// NBA teams tagged on a news story (ids 1-30), with abbreviation for a clickable logo.
+function newsTeamInfos(a) {
+  const out = [];
+  const seen = new Set();
+  for (const c of a?.categories || []) {
+    if (c?.type !== "team" || !c.team || typeof c.team !== "object") continue;
+    const id = String(c.team.id ?? "");
+    if (!/^\d+$/.test(id) || Number(id) > 30 || seen.has(id)) continue;
+    seen.add(id);
+    const abbr = c.team.abbreviation || "";
+    out.push({ id, abbr, name: c.team.description || abbr, logo: logoFor({ abbreviation: abbr }, false), logoDark: logoFor({ abbreviation: abbr }, true) });
+  }
+  return out;
+}
+
+function newsImage(a) {
+  const imgs = Array.isArray(a?.images) ? a.images.filter((i) => typeof i?.url === "string" && /^https:\/\//.test(i.url)) : [];
+  if (!imgs.length) return "";
+  const pick = imgs.find((i) => i.type === "header") || imgs[0];
+  return pick.url;
+}
+
+function newsLink(a) {
+  const href = a?.links?.web?.href || a?.links?.mobile?.href || "";
+  return typeof href === "string" && /^https?:\/\//.test(href) ? href.replace(/^http:\/\//, "https://") : "";
+}
+
+export function parseNews(json) {
+  if (!json || !Array.isArray(json.articles)) return { ok: false, items: [] };
+  const items = [];
+  for (const a of json.articles) {
+    const headline = typeof a?.headline === "string" ? a.headline.trim() : "";
+    const d = new Date(a?.published || a?.lastModified);
+    if (!headline || Number.isNaN(d.getTime())) continue;
+    // ESPN recaps start with a dash ("— Nikola Jokic had..."), and video clips repeat the headline.
+    let description = typeof a?.description === "string" ? a.description.replace(/^\s*[—–-]+\s*/, "").trim() : "";
+    if (description === headline) description = "";
+    const teams = newsTeams(a);
+    const item = {
+      id: String(a?.id ?? a?.dataSourceIdentifier ?? headline),
+      headline,
+      description,
+      published: d.toISOString(),
+      image: newsImage(a),
+      link: newsLink(a),
+      video: a?.type === "Media",
+      byline: typeof a?.byline === "string" ? a.byline.trim() : "",
+      teams,
+      teamInfos: newsTeamInfos(a),
+    };
+    // Tagged with the Nuggets and no more than a couple of other NBA teams, or it says
+    // "Nuggets"/"Denver". A passing mention of Jokic in a league-wide story doesn't count.
+    const nbaTeams = teams.filter((id) => /^\d+$/.test(id) && Number(id) <= 30);
+    item.nuggets = NUGGETS_WORDS.test(`${headline} ${description}`) || (teams.includes(NUGGETS_ID) && nbaTeams.length <= 2);
+    items.push(item);
+  }
+  return { ok: true, items };
+}
+
+// Newest first; exact duplicate stories (same id) dropped.
+export function sortNews(lists) {
+  const seen = new Set();
+  const out = [];
+  for (const it of lists.flat()) {
+    if (seen.has(it.id)) continue;
+    seen.add(it.id);
+    out.push(it);
+  }
+  return out.sort((a, b) => (a.published < b.published ? 1 : a.published > b.published ? -1 : 0));
+}
+
+export async function fetchNews(nuggets = false) {
+  const url = `${NEWS_URL}?limit=${NEWS_LIMIT}${nuggets ? `&team=${NUGGETS_ID}` : ""}`;
+  const parsed = parseNews(await fetchJson(url));
+  if (!parsed.ok) throw new Error("Unexpected data");
+  return sortNews([parsed.items]);
+}
+
+const dateTimeFmt = new Intl.DateTimeFormat("en-US", { timeZone: TZ, weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+// "Just now", "5m ago", "2h ago", "3d ago"
+export function relativeTime(iso, nowMs = Date.now()) {
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return "";
+  const diff = nowMs - t;
+  if (diff < 60 * 1000) return "Just now";
+  const mins = Math.floor(diff / 60000);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+export function publishedMT(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${dateTimeFmt.format(d)} MT`;
 }
 
 // ---------------------------------------------------------------- fetch
@@ -590,7 +717,7 @@ export function readCache(key, storage = storageOrNull()) {
     const raw = storage.getItem(CACHE_PREFIX + key);
     if (!raw) return null;
     const data = JSON.parse(raw);
-    return data && (Array.isArray(data.games) || data.summary || Array.isArray(data.items)) ? data : null;
+    return data && (Array.isArray(data.games) || data.summary || Array.isArray(data.items) || data.data || data.months) ? data : null;
   } catch {
     return null;
   }
@@ -658,12 +785,27 @@ function logoHtml(team) {
   return `<picture class="logo"><source srcset="${esc(team.logoDark)}" media="(prefers-color-scheme: dark)"><img src="${esc(team.logo)}" alt="" width="36" height="36" loading="lazy" decoding="async"></picture>`;
 }
 
+// Marks an element as a team link (opens the team panel). Spans with role=link are used
+// because team names often sit inside the game-card <button>, where a nested button or
+// <a> would be invalid HTML.
+function teamAttrs(team) {
+  const id = String(team?.id ?? "");
+  if (!/^\d+$/.test(id) || !team?.abbr || team.abbr === "TBD") return "";
+  return ` data-team-id="${esc(id)}" role="link" tabindex="0" title="${esc(team.name || team.abbr)}: roster and standings"`;
+}
+
+function playerAttrs(id, name) {
+  const pid = String(id ?? "");
+  if (!/^\d+$/.test(pid)) return "";
+  return ` data-player-id="${esc(pid)}" role="link" tabindex="0" title="${esc(name || "Player")}: player stats"`;
+}
+
 function teamRowHtml(team, g, { showScore, side }) {
   const lost = g.state === "post" && !team.winner && (g.away.winner || g.home.winner);
   const nug = team.id === NUGGETS_ID ? " nuggets-team" : "";
   const label = g.neutral ? "" : side === "away" ? "Away" : "Home";
   const meta = [label, team.record].filter(Boolean).join(" · ");
-  return `<div class="team${lost ? " lost" : ""}${nug}">
+  return `<div class="team${lost ? " lost" : ""}${nug}"${teamAttrs(team)}>
     ${logoHtml(team)}
     <div class="team-name"><span class="name-full">${esc(team.name)}</span><span class="name-short">${esc(team.short)}</span>${meta ? `<span class="team-meta">${esc(meta)}</span>` : ""}</div>
     <div class="score">${showScore ? esc(team.score || "–") : ""}</div>
@@ -705,14 +847,14 @@ export function broadcastsHtml(g, { compact = false } = {}) {
 }
 
 function leaderLine(label, entries) {
-  const v = entries?.length ? entries.map((e) => `${esc(e.name)} <b>${esc(e.value)}</b>`).join(", ") : "—";
+  const v = entries?.length ? entries.map((e) => `<span class="entity-link"${playerAttrs(e.id, e.name)}>${esc(e.name)}</span> <b>${esc(e.value)}</b>`).join(", ") : "—";
   return `<div class="ld-line"><dt>${label}</dt><dd>${v}</dd></div>`;
 }
 
 export function leadersHtml(g) {
   const cols = [g.away, g.home]
     .filter((t) => t.leaders)
-    .map((t) => `<div class="ld-team"><p class="ld-team-name">${esc(t.short || t.abbr)}</p><dl class="ld-list">${leaderLine("PTS", t.leaders.points)}${leaderLine("REB", t.leaders.rebounds)}${leaderLine("AST", t.leaders.assists)}</dl></div>`)
+    .map((t) => `<div class="ld-team"><p class="ld-team-name"><span class="entity-link"${teamAttrs(t)}>${esc(t.short || t.abbr)}</span></p><dl class="ld-list">${leaderLine("PTS", t.leaders.points)}${leaderLine("REB", t.leaders.rebounds)}${leaderLine("AST", t.leaders.assists)}</dl></div>`)
     .join("");
   const season = [g.away, g.home].some((t) => t.leaders?.season);
   const title = season ? "Season leaders (per game)" : "Game leaders";
@@ -760,16 +902,16 @@ export function upcomingRowHtml(g, { nuggetsView = false } = {}) {
     const opp = g.away.id === NUGGETS_ID ? g.home : g.away;
     const at = nuggetsSide(g);
     const where = g.neutral ? "Neutral site" : at === "@" ? "Away" : "Home";
-    matchup = `<div class="up-match">
+    matchup = `<div class="up-match"${teamAttrs(opp)}>
       ${logoHtml(opp)}
       <div class="team-name"><span class="up-opp"><span class="at">${esc(at)}</span> ${esc(opp.name)}</span><span class="team-meta">${esc(where)}${opp.record ? ` · ${esc(opp.record)}` : ""}</span></div>
     </div>`;
   } else {
     const sep = g.neutral ? "vs" : "@";
     matchup = `<div class="up-match two">
-      <div class="up-team">${logoHtml(g.away)}<span class="up-names"><span>${esc(g.away.short)}</span>${g.neutral ? "" : `<small>Away</small>`}</span></div>
+      <div class="up-team"${teamAttrs(g.away)}>${logoHtml(g.away)}<span class="up-names"><span>${esc(g.away.short)}</span>${g.neutral ? "" : `<small>Away</small>`}</span></div>
       <span class="sep">${sep}</span>
-      <div class="up-team">${logoHtml(g.home)}<span class="up-names"><span>${esc(g.home.short)}</span>${g.neutral ? "" : `<small>Home</small>`}</span></div>
+      <div class="up-team"${teamAttrs(g.home)}>${logoHtml(g.home)}<span class="up-names"><span>${esc(g.home.short)}</span>${g.neutral ? "" : `<small>Home</small>`}</span></div>
     </div>`;
   }
   const result = g.state !== "pre" ? `<span class="up-score">${esc(g.away.score)}–${esc(g.home.score)}</span>` : "";
@@ -815,11 +957,12 @@ function reasonText(r) {
 
 function playerRowHtml(p) {
   const pos = p.pos ? ` <small>${esc(p.pos)}</small>` : "";
+  const name = `<span class="entity-link"${playerAttrs(p.id, p.fullName || p.name)}>${esc(p.name)}</span>`;
   if (p.dnp) {
-    return `<tr class="dnp"><th scope="row" class="pl">${esc(p.name)}${pos}</th><td class="dnp-reason" colspan="${BOX_COLS.length}">${esc(reasonText(p.reason))}</td></tr>`;
+    return `<tr class="dnp"><th scope="row" class="pl">${name}${pos}</th><td class="dnp-reason" colspan="${BOX_COLS.length}">${esc(reasonText(p.reason))}</td></tr>`;
   }
   const cells = BOX_COLS.map(([key, label]) => `<td${label === "PTS" ? ' class="pts"' : ""}>${esc(p.stats[key] || "–")}</td>`).join("");
-  return `<tr><th scope="row" class="pl">${esc(p.name)}${pos}</th>${cells}</tr>`;
+  return `<tr><th scope="row" class="pl">${name}${pos}</th>${cells}</tr>`;
 }
 
 function groupRowHtml(label) {
@@ -838,7 +981,7 @@ export function boxScoreHtml(group, team, sideLabel) {
     ? `<tr class="tot"><th scope="row" class="pl">Team</th>${BOX_COLS.map(([key]) => `<td>${esc(group.totals[key] || "")}</td>`).join("")}</tr>`
     : "";
   return `<section class="box">
-    <h3 class="gm-h3">${logoHtml(team)}<span>${esc(team.name)}</span>${sideLabel ? `<small>${esc(sideLabel)}</small>` : ""}</h3>
+    <h3 class="gm-h3"><span class="entity-link team-entity"${teamAttrs(team)}>${logoHtml(team)}<span>${esc(team.name)}</span></span>${sideLabel ? `<small>${esc(sideLabel)}</small>` : ""}</h3>
     <div class="scroll" tabindex="0" role="region" aria-label="${esc(team.short)} box score, scroll sideways for more">
       <table class="box-table">
         <thead><tr><th scope="col" class="pl">Player</th>${head}</tr></thead>
@@ -858,7 +1001,7 @@ export function lineScoreHtml(away, home, neutral = false) {
   const row = (t, side) => {
     const cells = Array.from({ length: n }, (_, i) => `<td>${esc(t.linescores[i] ?? "–")}</td>`).join("");
     const label = neutral ? "" : ` <small>${side}</small>`;
-    return `<tr><th scope="row" class="pl">${esc(t.abbr || t.short)}${label}</th>${cells}<td class="tot-col">${esc(t.score || "–")}</td></tr>`;
+    return `<tr><th scope="row" class="pl"><span class="entity-link"${teamAttrs(t)}>${esc(t.abbr || t.short)}</span>${label}</th>${cells}<td class="tot-col">${esc(t.score || "–")}</td></tr>`;
   };
   return `<section class="lines">
     <h3 class="gm-h3 plain">Line score</h3>
@@ -879,7 +1022,7 @@ export function teamStatsHtml(rows, away, home) {
   return `<section class="teamstats">
     <h3 class="gm-h3 plain">Team stats</h3>
     <table class="ts-table">
-      <thead><tr><th scope="col" class="ts-away">${esc(away.abbr || away.short)}</th><th scope="col"></th><th scope="col" class="ts-home">${esc(home.abbr || home.short)}</th></tr></thead>
+      <thead><tr><th scope="col" class="ts-away"><span class="entity-link"${teamAttrs(away)}>${esc(away.abbr || away.short)}</span></th><th scope="col"></th><th scope="col" class="ts-home"><span class="entity-link"${teamAttrs(home)}>${esc(home.abbr || home.short)}</span></th></tr></thead>
       <tbody>${body}</tbody>
     </table>
   </section>`;
@@ -896,7 +1039,7 @@ export function modalHeaderHtml(g, sum) {
   const team = (t, side) => {
     const label = neutral ? "" : side;
     const meta = [label, t.record].filter(Boolean).join(" · ");
-    return `<div class="gm-team">
+    return `<div class="gm-team"${teamAttrs(t)}>
       ${logoHtml(t)}
       <span class="gm-team-name">${esc(t.name || t.short || "TBD")}</span>
       ${meta ? `<span class="team-meta">${esc(meta)}</span>` : ""}
@@ -919,7 +1062,7 @@ export function modalHeaderHtml(g, sum) {
 
 function txTeamHtml(team) {
   if (!team) return `<div class="tx-team"><span class="logo logo-empty" aria-hidden="true">?</span></div>`;
-  return `<div class="tx-team"><span role="img" aria-label="${esc(team.name)}" title="${esc(team.name)}">${logoHtml(team)}</span><span class="tx-abbr" aria-hidden="true">${esc(team.abbr)}</span></div>`;
+  return `<div class="tx-team entity-link"${teamAttrs(team)}><span role="img" aria-label="${esc(team.name)}">${logoHtml(team)}</span><span class="tx-abbr" aria-hidden="true">${esc(team.abbr)}</span></div>`;
 }
 
 export function transactionRowHtml(tx) {
@@ -946,6 +1089,277 @@ export function transactionsHtml(items, todayYmd) {
     .join("");
 }
 
+function newsTimeHtml(a, nowMs) {
+  const rel = relativeTime(a.published, nowMs);
+  const abs = publishedMT(a.published);
+  return `<time class="news-time" datetime="${esc(a.published)}">${rel ? `<span class="news-rel">${esc(rel)}</span>` : ""}<span>${esc(abs)}</span></time>`;
+}
+
+export function newsItemHtml(a, nowMs = Date.now(), { showBadge = true } = {}) {
+  const tag = a.link ? "a" : "div";
+  const attrs = a.link ? ` href="${esc(a.link)}" target="_blank" rel="noopener noreferrer"` : "";
+  const thumb = a.image
+    ? `<span class="news-thumb"><img src="${esc(a.image)}" alt="" width="160" height="90" loading="lazy" decoding="async" onerror="this.parentNode.hidden=true">${a.video ? `<span class="news-play" aria-hidden="true">▶</span>` : ""}</span>`
+    : "";
+  const meta = [a.video ? "Video" : "", a.byline].filter(Boolean).map((m) => `<span>${esc(m)}</span>`).join("");
+  const infos = Array.isArray(a.teamInfos) ? a.teamInfos : [];
+  const teamChips = infos.length && infos.length <= 3
+    ? infos.map((t) => `<span class="news-team entity-link"${teamAttrs(t)}>${logoHtml(t)}<span>${esc(t.abbr)}</span></span>`).join("")
+    : "";
+  return `<article class="news-item card${a.nuggets ? " nuggets" : ""}">
+    <${tag} class="news-link"${attrs}>
+      <span class="news-text">
+        <span class="news-headline">${esc(a.headline)}${a.link ? `&nbsp;<span class="news-ext" aria-hidden="true">↗</span>` : ""}</span>
+        ${a.description ? `<span class="news-desc">${esc(a.description)}</span>` : ""}
+        <span class="news-meta">${newsTimeHtml(a, nowMs)}${meta}${teamChips}${a.nuggets && showBadge ? ` <span class="badge">Nuggets</span>` : ""}</span>
+      </span>
+      ${thumb}
+    </${tag}>
+  </article>`;
+}
+
+// ---------------------------------------------------------------- team and player panels
+
+const ROSTER_POS_ORDER = { G: 0, PG: 0, SG: 0, F: 1, SF: 1, PF: 1, C: 2 };
+
+function experienceLabel(years) {
+  if (years == null || years === "") return "";
+  const n = Number(years);
+  if (Number.isNaN(n)) return "";
+  return n === 0 ? "R" : String(n);
+}
+
+export function parseRoster(json) {
+  if (!json || !Array.isArray(json.athletes)) return { ok: false };
+  const t = json.team || {};
+  const players = json.athletes.map((a) => ({
+    id: String(a?.id ?? ""),
+    name: a?.displayName || a?.fullName || "",
+    jersey: a?.jersey || "",
+    pos: a?.position?.abbreviation || "",
+    age: a?.age != null ? String(a.age) : "",
+    height: (a?.displayHeight || "").replace(/'\s+/, "'"),
+    weight: a?.displayWeight || "",
+    exp: experienceLabel(a?.experience?.years),
+    college: a?.college?.name || "",
+    headshot: a?.headshot?.href || "",
+    injury: (a?.injuries || []).map((i) => i?.status).filter(Boolean)[0] || "",
+  }));
+  players.sort((a, b) => (ROSTER_POS_ORDER[a.pos] ?? 3) - (ROSTER_POS_ORDER[b.pos] ?? 3) || a.name.localeCompare(b.name));
+  const coach = (json.coach || [])[0];
+  return {
+    ok: true,
+    team: {
+      id: String(t.id ?? ""),
+      abbr: t.abbreviation || "",
+      name: t.displayName || "",
+      nickname: t.name || "",
+      record: t.recordSummary || "",
+      standing: t.standingSummary || "",
+      logo: logoFor(t, false) || (t.abbreviation ? `${LOGO_BASE}/500/scoreboard/${t.abbreviation.toLowerCase()}.png` : ""),
+      logoDark: logoFor(t, true),
+      color: t.color || "",
+    },
+    coach: coach ? `${coach.firstName || ""} ${coach.lastName || ""}`.trim() : "",
+    season: json.season?.displayName || "",
+    players,
+  };
+}
+
+function standingStat(entry, name) {
+  const st = (entry?.stats || []).find((x) => x?.name === name);
+  return st?.displayValue ?? "";
+}
+
+export function parseStandings(json) {
+  if (!json || !Array.isArray(json.children)) return { ok: false, teams: {} };
+  const teams = {};
+  for (const conf of json.children) {
+    const confEntries = conf?.standings?.entries || [];
+    for (const e of confEntries) {
+      const id = String(e?.team?.id ?? "");
+      if (!id) continue;
+      teams[id] = {
+        ...(teams[id] || {}),
+        conf: conf.abbreviation || conf.name || "",
+        confName: conf.name || "",
+        confRank: standingStat(e, "playoffSeed"),
+        wins: standingStat(e, "wins"),
+        losses: standingStat(e, "losses"),
+        pct: standingStat(e, "winPercent"),
+        gb: standingStat(e, "gamesBehind"),
+        streak: standingStat(e, "streak"),
+        home: standingStat(e, "Home"),
+        road: standingStat(e, "Road"),
+        l10: standingStat(e, "Last Ten Games"),
+      };
+    }
+    for (const div of conf?.children || []) {
+      const entries = [...(div?.standings?.entries || [])];
+      // With level=3 the team records sit on the division entries, not the conference.
+      for (const e of entries) {
+        const id = String(e?.team?.id ?? "");
+        if (!id || teams[id]?.wins) continue;
+        teams[id] = {
+          ...(teams[id] || {}),
+          conf: conf.abbreviation || conf.name || "",
+          confName: conf.name || "",
+          confRank: standingStat(e, "playoffSeed"),
+          wins: standingStat(e, "wins"),
+          losses: standingStat(e, "losses"),
+          pct: standingStat(e, "winPercent"),
+          gb: standingStat(e, "gamesBehind"),
+          streak: standingStat(e, "streak"),
+          home: standingStat(e, "Home"),
+          road: standingStat(e, "Road"),
+          l10: standingStat(e, "Last Ten Games"),
+        };
+      }
+      entries.sort((a, b) => Number(standingStat(b, "wins") || 0) - Number(standingStat(a, "wins") || 0) || Number(standingStat(a, "losses") || 0) - Number(standingStat(b, "losses") || 0));
+      entries.forEach((e, i) => {
+        const id = String(e?.team?.id ?? "");
+        if (!id) return;
+        teams[id] = { ...(teams[id] || {}), division: div.name || "", divRank: i + 1, divSize: entries.length };
+      });
+    }
+  }
+  return { ok: true, teams };
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// ESPN's displayDOB is day/month/year ("19/2/1995").
+function formatDob(display) {
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(String(display || "").trim());
+  if (!m) return display || "";
+  const month = MONTHS[Number(m[2]) - 1];
+  return month ? `${month} ${Number(m[1])}, ${m[3]}` : display;
+}
+
+export function parseAthlete(json) {
+  const a = json?.athlete;
+  if (!a || !a.id) return { ok: false };
+  const team = a.team || {};
+  return {
+    ok: true,
+    player: {
+      id: String(a.id),
+      name: a.displayName || a.fullName || "",
+      jersey: a.displayJersey || (a.jersey ? `#${a.jersey}` : ""),
+      pos: a.position?.abbreviation || "",
+      posName: a.position?.displayName || "",
+      height: (a.displayHeight || "").replace(/'\s+/, "'"),
+      weight: a.displayWeight || "",
+      age: a.age != null ? String(a.age) : "",
+      dob: formatDob(a.displayDOB),
+      birthPlace: a.displayBirthPlace || "",
+      college: a.college?.name || "",
+      draft: a.displayDraft || "",
+      experience: a.displayExperience || "",
+      headshot: a.headshot?.href || `https://a.espncdn.com/i/headshots/nba/players/full/${a.id}.png`,
+      status: a.status?.name || "",
+      team: team.id
+        ? { id: String(team.id), abbr: team.abbreviation || "", name: team.displayName || "", logo: logoFor(team, false), logoDark: logoFor(team, true) }
+        : null,
+    },
+  };
+}
+
+const SEASON_AVG_COLUMNS = [
+  ["gamesPlayed", "GP"],
+  ["avgMinutes", "MIN"],
+  ["avgPoints", "PTS"],
+  ["avgRebounds", "REB"],
+  ["avgAssists", "AST"],
+  ["avgSteals", "STL"],
+  ["avgBlocks", "BLK"],
+  ["fieldGoalPct", "FG%"],
+  ["threePointPct", "3P%"],
+  ["freeThrowPct", "FT%"],
+];
+const GAME_LOG_COLUMNS = [
+  ["MIN", "MIN"],
+  ["PTS", "PTS"],
+  ["REB", "REB"],
+  ["AST", "AST"],
+  ["STL", "STL"],
+  ["BLK", "BLK"],
+  ["FG%", "FG%"],
+  ["3P%", "3P%"],
+  ["FT%", "FT%"],
+];
+
+export function parseAthleteOverview(json) {
+  if (!json || typeof json !== "object") return { ok: false };
+  const st = json.statistics || {};
+  const names = Array.isArray(st.names) ? st.names : [];
+  const splits = (Array.isArray(st.splits) ? st.splits : []).map((sp) => {
+    const stats = {};
+    for (const [key] of SEASON_AVG_COLUMNS) {
+      const i = names.indexOf(key);
+      stats[key] = i >= 0 && Array.isArray(sp?.stats) && sp.stats[i] != null ? String(sp.stats[i]) : "";
+    }
+    return { label: sp?.displayName || "", stats };
+  });
+  const gl = json.gameLog || {};
+  const events = gl.events && typeof gl.events === "object" ? gl.events : {};
+  const statBlocks = Array.isArray(gl.statistics) ? gl.statistics : [];
+  const labels = statBlocks[0]?.labels || [];
+  const statByEvent = new Map();
+  for (const row of statBlocks[0]?.events || []) if (row?.eventId) statByEvent.set(String(row.eventId), row.stats || []);
+  const games = Object.values(events)
+    .map((ev) => {
+      const d = new Date(ev?.gameDate);
+      const teamId = String(ev?.team?.id ?? "");
+      const isHome = teamId && String(ev?.homeTeamId ?? "") === teamId;
+      const teamScore = isHome ? ev?.homeTeamScore : ev?.awayTeamScore;
+      const oppScore = isHome ? ev?.awayTeamScore : ev?.homeTeamScore;
+      const stats = {};
+      const arr = statByEvent.get(String(ev?.id)) || [];
+      for (const [label] of GAME_LOG_COLUMNS) {
+        const i = labels.indexOf(label);
+        stats[label] = i >= 0 && arr[i] != null ? String(arr[i]) : "";
+      }
+      return {
+        id: String(ev?.id ?? ""),
+        startMs: Number.isNaN(d.getTime()) ? 0 : d.getTime(),
+        day: Number.isNaN(d.getTime()) ? "" : denverYmd(d),
+        atVs: ev?.atVs || (isHome ? "vs" : "@"),
+        opp: ev?.opponent?.abbreviation || "",
+        oppName: ev?.opponent?.displayName || "",
+        result: ev?.gameResult || "",
+        score: teamScore != null && oppScore != null ? `${teamScore}-${oppScore}` : ev?.score || "",
+        stats,
+      };
+    })
+    .sort((a, b) => b.startMs - a.startMs);
+  return { ok: true, splits, games };
+}
+
+export async function fetchRoster(teamId) {
+  const parsed = parseRoster(await fetchJson(`${ROSTER_URL}/${encodeURIComponent(teamId)}/roster`));
+  if (!parsed.ok) throw new Error("Unexpected data");
+  return parsed;
+}
+
+export async function fetchStandings() {
+  const parsed = parseStandings(await fetchJson(`${STANDINGS_URL}?level=3`));
+  if (!parsed.ok) throw new Error("Unexpected data");
+  return parsed;
+}
+
+export async function fetchAthlete(playerId) {
+  const parsed = parseAthlete(await fetchJson(`${ATHLETE_URL}/${encodeURIComponent(playerId)}`));
+  if (!parsed.ok) throw new Error("Unexpected data");
+  return parsed;
+}
+
+export async function fetchAthleteOverview(playerId) {
+  const parsed = parseAthleteOverview(await fetchJson(`${ATHLETE_URL}/${encodeURIComponent(playerId)}/overview`));
+  if (!parsed.ok) throw new Error("Unexpected data");
+  return parsed;
+}
+
 const modalState = {
   open: false,
   id: null,
@@ -958,7 +1372,7 @@ const modalState = {
 function findGameById(id) {
   const pools = [];
   for (const e of state.days.values()) pools.push(e.games || []);
-  for (const d of Object.values(state.upcoming?.days || {})) pools.push(d.games || []);
+  for (const m of Object.values(state.upcoming?.months || {})) pools.push(m.games || []);
   if (state.nuggets?.games) pools.push(state.nuggets.games);
   for (const games of pools) {
     const g = games.find((x) => x.id === id);
@@ -1115,6 +1529,257 @@ function closeGameModal({ fromPop = false } = {}) {
   if (opener && document.contains(opener)) opener.focus({ preventScroll: true });
 }
 
+// Stack of open team/player panels, top last. Each entry is one history entry, so Back and
+// Esc close the top panel only (player over team over game panel over the page).
+const entityStack = [];
+
+function entityKey(e) {
+  return `${e.kind}:${e.id}`;
+}
+
+function readEntityCache(key) {
+  const c = readCache(key);
+  return c && c.data ? c : null;
+}
+
+async function loadEntityData(e, slot, key, fetcher) {
+  const prev = e[slot] || readEntityCache(key);
+  if (prev && !e[slot]) e[slot] = { ...prev, fromCache: true };
+  try {
+    const data = await fetcher();
+    e[slot] = { data, fetchedAt: Date.now(), stale: false };
+    writeCache(key, { data, fetchedAt: e[slot].fetchedAt });
+  } catch {
+    if (e[slot]) e[slot] = { ...e[slot], stale: true };
+    else e[slot] = { data: null, fetchedAt: 0, stale: true, missing: true };
+  }
+}
+
+function loadTeamPanel(e) {
+  return Promise.all([
+    loadEntityData(e, "roster", `roster:${e.id}`, () => fetchRoster(e.id)),
+    loadEntityData(e, "standings", "standings", () => fetchStandings()),
+  ]);
+}
+
+function loadPlayerPanel(e) {
+  return Promise.all([
+    loadEntityData(e, "bio", `athlete:${e.id}`, () => fetchAthlete(e.id)),
+    loadEntityData(e, "overview", `athleteOverview:${e.id}`, () => fetchAthleteOverview(e.id)),
+  ]);
+}
+
+function statTile(label, value) {
+  return `<div class="stat-tile"><span class="stat-label">${esc(label)}</span><span class="stat-value">${esc(value || "–")}</span></div>`;
+}
+
+function headshotHtml(src, name) {
+  if (!src) return `<span class="headshot headshot-empty" aria-hidden="true"></span>`;
+  return `<img class="headshot" src="${esc(src)}" alt="${esc(name)}" width="96" height="70" loading="lazy" decoding="async" onerror="this.style.visibility='hidden'">`;
+}
+
+function entityStatusHtml(entries) {
+  const bits = [];
+  const withData = entries.filter((x) => x?.fetchedAt);
+  const at = Math.max(0, ...withData.map((x) => x.fetchedAt));
+  const stale = entries.some((x) => x?.stale && x?.data);
+  if (at) bits.push(`${stale ? "Last updated" : "Updated"} ${formatUpdated(at)}`);
+  if (stale) bits.push("Refresh failed. Still showing the last good data.");
+  return bits.length ? `<p class="gm-updated${stale ? " stale" : ""}">${esc(bits.join(" · "))}</p>` : "";
+}
+
+function teamPanelHtml(e) {
+  const r = e.roster?.data;
+  const st = e.standings?.data?.teams?.[e.id];
+  const team = r?.team || e.fallback || { id: e.id, name: "Team", abbr: "" };
+  const record = (st?.wins && st?.losses ? `${st.wins}-${st.losses}` : "") || team.record || "";
+  const standingBits = [];
+  if (st?.confRank) standingBits.push(`${ordinal(Number(st.confRank))} in the ${st.confName || st.conf}`);
+  if (st?.divRank && st?.division) standingBits.push(`${ordinal(st.divRank)} in the ${st.division}${/division/i.test(st.division) ? "" : " Division"}`);
+  if (!standingBits.length && team.standing) standingBits.push(team.standing);
+  const head = `<div class="entity-head${e.id === NUGGETS_ID ? " nuggets" : ""}">
+    ${logoHtml({ logo: team.logo, logoDark: team.logoDark })}
+    <div class="entity-head-text">
+      <p class="entity-name">${esc(team.name || "Team")}</p>
+      <p class="entity-sub">${esc([record, ...standingBits].filter(Boolean).join(" · ") || (e.roster ? "" : "Loading…"))}</p>
+      ${r?.coach ? `<p class="entity-sub">Head coach: ${esc(r.coach)}</p>` : ""}
+    </div>
+  </div>`;
+  let standing = "";
+  if (st) {
+    const tiles = [
+      ["Win %", st.pct],
+      ["Conf. GB", st.gb],
+      ["Streak", st.streak],
+      ["Home", st.home],
+      ["Road", st.road],
+      ["Last 10", st.l10],
+    ].filter(([, v]) => v !== "" && v != null);
+    if (tiles.length) standing = `<section class="entity-section"><h3 class="gm-h3 plain">Record and standing</h3><div class="stat-tiles">${tiles.map(([l, v]) => statTile(l, v)).join("")}</div></section>`;
+  } else if (e.standings?.missing) {
+    standing = `<p class="placeholder card small">Standings aren't available right now.</p>`;
+  }
+  let roster = "";
+  if (r && r.players.length) {
+    const rows = r.players
+      .map((p) => `<tr>
+        <td class="num">${esc(p.jersey || "–")}</td>
+        <th scope="row" class="pl"><span class="roster-player"><span class="entity-link"${playerAttrs(p.id, p.name)}>${esc(p.name)}</span>${p.injury ? `<small class="inj">${esc(p.injury)}</small>` : ""}</span></th>
+        <td>${esc(p.pos || "–")}</td>
+        <td>${esc(p.age || "–")}</td>
+        <td>${esc(p.height || "–")}</td>
+        <td>${esc(p.weight ? p.weight.replace(/\s*lbs/, "") : "–")}</td>
+        <td>${esc(p.exp || "–")}</td>
+      </tr>`)
+      .join("");
+    roster = `<section class="entity-section"><h3 class="gm-h3 plain">Roster <small>${r.players.length} players${r.season ? ` · ${esc(r.season)}` : ""}</small></h3>
+      <div class="scroll" tabindex="0" role="region" aria-label="Roster, scroll sideways for more">
+        <table class="roster-table">
+          <thead><tr><th scope="col" class="num">#</th><th scope="col" class="pl">Player</th><th scope="col">Pos</th><th scope="col">Age</th><th scope="col">Ht</th><th scope="col">Wt</th><th scope="col" title="Years of NBA experience (R = rookie)">Exp</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <p class="fine-print">Wt in lbs. Exp = years of NBA experience (R = rookie). Tap a player for stats.</p>
+    </section>`;
+  } else if (!e.roster) {
+    roster = `<p class="placeholder card">Loading roster…</p>`;
+  } else {
+    roster = `<p class="placeholder card">Couldn't load the roster.</p>`;
+  }
+  return head + entityStatusHtml([e.roster, e.standings]) + standing + roster;
+}
+
+function playerPanelHtml(e) {
+  const bio = e.bio?.data?.player;
+  const ov = e.overview?.data;
+  const name = bio?.name || e.fallback?.name || "Player";
+  const team = bio?.team;
+  const bioBits = [bio?.jersey, bio?.posName || bio?.pos].filter(Boolean).join(" · ");
+  const head = `<div class="entity-head player-head${team?.id === NUGGETS_ID ? " nuggets" : ""}">
+    ${headshotHtml(bio?.headshot || (e.bio ? "" : `https://a.espncdn.com/i/headshots/nba/players/full/${e.id}.png`), name)}
+    <div class="entity-head-text">
+      <p class="entity-name">${esc(name)}</p>
+      ${bioBits ? `<p class="entity-sub">${esc(bioBits)}</p>` : ""}
+      ${team ? `<p class="entity-sub entity-team"><span class="entity-link team-entity"${teamAttrs(team)}>${logoHtml(team)}<span>${esc(team.name)}</span></span></p>` : ""}
+    </div>
+  </div>`;
+  let info = "";
+  if (bio) {
+    const rows = [
+      ["Height", bio.height],
+      ["Weight", bio.weight],
+      ["Age", bio.age ? `${bio.age}${bio.dob ? ` (${bio.dob})` : ""}` : bio.dob],
+      ["Birthplace", bio.birthPlace],
+      ["College", bio.college],
+      ["Draft", bio.draft],
+      ["Experience", bio.experience],
+    ].filter(([, v]) => v);
+    info = `<section class="entity-section"><h3 class="gm-h3 plain">Bio</h3><dl class="bio-list">${rows.map(([l, v]) => `<div><dt>${esc(l)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl></section>`;
+  } else if (!e.bio) {
+    info = `<p class="placeholder card">Loading player…</p>`;
+  } else {
+    info = `<p class="placeholder card">Couldn't load player info.</p>`;
+  }
+  let averages = "";
+  if (ov && ov.splits.length) {
+    const head2 = SEASON_AVG_COLUMNS.map(([, l]) => `<th scope="col">${l}</th>`).join("");
+    const rows = ov.splits
+      .map((sp) => `<tr><th scope="row" class="pl">${esc(sp.label)}</th>${SEASON_AVG_COLUMNS.map(([k]) => `<td>${esc(sp.stats[k] || "–")}</td>`).join("")}</tr>`)
+      .join("");
+    averages = `<section class="entity-section"><h3 class="gm-h3 plain">Season averages</h3>
+      <div class="scroll" tabindex="0" role="region" aria-label="Season averages, scroll sideways for more">
+        <table class="stats-table"><thead><tr><th scope="col" class="pl"></th>${head2}</tr></thead><tbody>${rows}</tbody></table>
+      </div></section>`;
+  } else if (ov) {
+    averages = `<p class="placeholder card small">No season averages listed.</p>`;
+  } else if (e.overview?.missing) {
+    averages = `<p class="placeholder card small">Season averages aren't available right now.</p>`;
+  }
+  let log = "";
+  if (ov && ov.games.length) {
+    const head2 = GAME_LOG_COLUMNS.map(([, l]) => `<th scope="col">${l}</th>`).join("");
+    const rows = ov.games
+      .map((g) => `<tr>
+        <th scope="row" class="pl"><span class="gl-date">${esc(g.day ? shortDayFmt.format(ymdAsUtcNoon(g.day)) : "")}</span> <span class="gl-opp">${esc(g.atVs)} ${esc(g.opp)}</span>${g.result ? ` <span class="gl-res gl-${g.result === "W" ? "w" : "l"}">${esc(g.result)}</span>` : ""}${g.score ? ` <small>${esc(g.score)}</small>` : ""}</th>
+        ${GAME_LOG_COLUMNS.map(([k]) => `<td>${esc(g.stats[k] || "–")}</td>`).join("")}
+      </tr>`)
+      .join("");
+    log = `<section class="entity-section"><h3 class="gm-h3 plain">Recent games</h3>
+      <div class="scroll" tabindex="0" role="region" aria-label="Recent games, scroll sideways for more">
+        <table class="stats-table gamelog"><thead><tr><th scope="col" class="pl">Game</th>${head2}</tr></thead><tbody>${rows}</tbody></table>
+      </div></section>`;
+  }
+  return head + entityStatusHtml([e.bio, e.overview]) + info + averages + log;
+}
+
+function renderEntityPanel() {
+  const modal = $("entity-modal");
+  const e = entityStack[entityStack.length - 1];
+  if (!modal || !e) return;
+  const title = e.kind === "team"
+    ? e.roster?.data?.team?.name || e.fallback?.name || "Team"
+    : e.bio?.data?.player?.name || e.fallback?.name || "Player";
+  $("em-title").textContent = title;
+  $("em-close").setAttribute("aria-label", entityStack.length > 1 || modalState.open ? "Close and go back" : "Close");
+  const body = $("em-body");
+  const same = body.dataset.key === entityKey(e);
+  const top = same ? body.scrollTop : 0;
+  const scrolls = same ? [...body.querySelectorAll(".scroll")].map((el) => el.scrollLeft) : [];
+  body.innerHTML = e.kind === "team" ? teamPanelHtml(e) : playerPanelHtml(e);
+  body.dataset.key = entityKey(e);
+  body.scrollTop = top;
+  body.querySelectorAll(".scroll").forEach((el, i) => { if (scrolls[i]) el.scrollLeft = scrolls[i]; });
+}
+
+function showEntityDialog() {
+  const modal = $("entity-modal");
+  if (!modal.open) {
+    if (typeof modal.showModal === "function") modal.showModal();
+    else modal.setAttribute("open", "");
+  }
+  document.documentElement.classList.add("modal-open");
+}
+
+function openEntityPanel(kind, id, opener, fallback = null) {
+  if (!/^\d+$/.test(String(id))) return;
+  const top = entityStack[entityStack.length - 1];
+  if (top && top.kind === kind && top.id === String(id)) return;
+  const e = { kind, id: String(id), opener: opener || document.activeElement, fallback };
+  entityStack.push(e);
+  try {
+    history.pushState({ nbaEntity: entityStack.length }, "");
+  } catch {
+    // ignore
+  }
+  renderEntityPanel();
+  showEntityDialog();
+  $("em-close").focus({ preventScroll: true });
+  const loader = kind === "team" ? loadTeamPanel(e) : loadPlayerPanel(e);
+  loader.then(() => {
+    if (entityStack.includes(e)) renderEntityPanel();
+  });
+}
+
+// Removes the top team/player panel. With a dialog swap when a panel remains underneath.
+function popEntityPanel() {
+  const e = entityStack.pop();
+  if (!e) return;
+  const modal = $("entity-modal");
+  if (entityStack.length) {
+    renderEntityPanel();
+  } else {
+    if (modal.open) modal.close();
+    if (!modalState.open) document.documentElement.classList.remove("modal-open");
+  }
+  const opener = e.opener;
+  if (opener && document.contains(opener) && opener.offsetParent !== null) opener.focus({ preventScroll: true });
+}
+
+function requestCloseEntityPanel() {
+  if (!entityStack.length) return;
+  history.back(); // popstate removes the panel
+}
+
 // ---------------------------------------------------------------- app
 
 const isBrowser = typeof document !== "undefined" && typeof window !== "undefined";
@@ -1129,6 +1794,9 @@ const state = {
   nuggets: null, // { games, fetchedAt }
   transactionsNuggets: false,
   transactions: null, // { items, fetchedAt, stale }
+  newsNuggets: false,
+  news: null, // { items, fetchedAt, stale }
+  newsTeam: null, // same shape, ESPN's Nuggets news feed
   timer: null,
   busy: false,
 };
@@ -1155,6 +1823,9 @@ function readHash() {
   if (view === "upcoming" || view === "nuggets") {
     state.view = "upcoming";
     state.upcomingNuggets = view === "nuggets";
+  } else if (view === "news" || view === "news-nuggets") {
+    state.view = "news";
+    state.newsNuggets = view === "news-nuggets";
   } else if (view === "transactions" || view === "transactions-nuggets") {
     state.view = "transactions";
     state.transactionsNuggets = view === "transactions-nuggets";
@@ -1171,6 +1842,7 @@ function writeHash() {
   let h = "#scores";
   if (state.view === "upcoming") h = state.upcomingNuggets ? "#nuggets" : "#upcoming";
   else if (state.view === "transactions") h = state.transactionsNuggets ? "#transactions-nuggets" : "#transactions";
+  else if (state.view === "news") h = state.newsNuggets ? "#news-nuggets" : "#news";
   else if (!state.followToday) h = `#scores/${state.day}`;
   if (location.hash !== h) history.replaceState(null, "", h);
 }
@@ -1232,29 +1904,101 @@ function renderScores() {
   }
 }
 
-async function loadUpcoming() {
-  const today = denverYmd();
-  const days = Array.from({ length: UPCOMING_DAYS }, (_, i) => addDays(today, i));
-  const results = await Promise.allSettled(days.map((d) => fetchDay(d)));
-  const prev = state.upcoming || readCache("upcoming") || { days: {} };
-  const next = { days: { ...prev.days }, failed: [], fetchedAt: prev.fetchedAt || 0 };
-  let anyOk = false;
-  results.forEach((r, i) => {
-    const d = days[i];
-    const prevDay = prev.days[d] ? { games: prev.days[d].games } : null;
-    if (r.status === "fulfilled" && shouldReplace(prevDay, r.value, true)) {
-      next.days[d] = { games: r.value, fetchedAt: Date.now() };
-      anyOk = true;
-    } else {
-      next.failed.push(d);
+// Upcoming is loaded one calendar month at a time: the current month first, then the next
+// month when the user scrolls near the bottom or taps "Load more". state.upcoming:
+// { months: { "YYYY-MM": { games, fetchedAt } }, failed: ["YYYY-MM"], loaded: ["YYYY-MM"],
+//   end: "YYYY-MM" | null (first month after the last scheduled games), fetchedAt }
+const monthFmt = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", year: "numeric" });
+function monthLabel(ym) {
+  const [y, m] = ym.split("-").map(Number);
+  return monthFmt.format(new Date(Date.UTC(y, m - 1, 1)));
+}
+
+let upcomingObserver = null;
+function watchUpcomingSentinel() {
+  if (upcomingObserver) {
+    upcomingObserver.disconnect();
+    upcomingObserver = null;
+  }
+  const el = $("upcoming-more-sentinel");
+  if (!el || typeof IntersectionObserver === "undefined") return;
+  upcomingObserver = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting) && state.view === "upcoming" && !state.upcomingNuggets) loadMoreUpcoming();
+  }, { rootMargin: "400px 0px" });
+  upcomingObserver.observe(el);
+}
+
+function upcomingState() {
+  if (!state.upcoming) {
+    const cached = readCache("upcomingMonths");
+    state.upcoming = cached && cached.months ? cached : { months: {}, failed: [], loaded: [], end: null, fetchedAt: 0 };
+  }
+  return state.upcoming;
+}
+
+async function loadUpcomingMonth(ym) {
+  const up = upcomingState();
+  const prev = up.months[ym];
+  try {
+    const games = await fetchMonth(ym);
+    if (shouldReplace(prev, games, true)) {
+      up.months[ym] = { games, fetchedAt: Date.now(), stale: false };
+      up.fetchedAt = Date.now();
+    } else if (prev) {
+      prev.stale = true;
     }
-  });
-  // Keep only the window.
-  for (const k of Object.keys(next.days)) if (!days.includes(k)) delete next.days[k];
-  if (anyOk) next.fetchedAt = Date.now();
-  next.window = days;
-  state.upcoming = next;
-  if (anyOk) writeCache("upcoming", next);
+    up.failed = up.failed.filter((m) => m !== ym);
+    if (!up.loaded.includes(ym)) up.loaded.push(ym);
+    up.loaded.sort();
+    // End of the schedule: an empty month after months that had games.
+    const today = denverYmd();
+    const anyLater = games.some((g) => g.day >= today);
+    if (!anyLater && ym > today.slice(0, 7)) up.end = ym;
+    writeCache("upcomingMonths", up);
+    return true;
+  } catch {
+    if (!up.failed.includes(ym)) up.failed.push(ym);
+    if (prev) prev.stale = true;
+    return false;
+  }
+}
+
+function nextUpcomingMonth() {
+  const up = upcomingState();
+  const todayMonth = denverYmd().slice(0, 7);
+  const loaded = up.loaded.filter((m) => m >= todayMonth);
+  if (!loaded.length) return todayMonth;
+  const next = addMonths(loaded[loaded.length - 1], 1);
+  if (up.end && next >= up.end) return null;
+  if (next > addMonths(todayMonth, UPCOMING_MAX_MONTHS)) return null;
+  return next;
+}
+
+let upcomingMoreBusy = false;
+async function loadMoreUpcoming() {
+  if (upcomingMoreBusy) return;
+  const ym = nextUpcomingMonth();
+  if (!ym) return;
+  upcomingMoreBusy = true;
+  renderUpcoming();
+  try {
+    await loadUpcomingMonth(ym);
+  } finally {
+    upcomingMoreBusy = false;
+    renderUpcoming();
+  }
+}
+
+async function loadUpcoming() {
+  const up = upcomingState();
+  const todayMonth = denverYmd().slice(0, 7);
+  // Drop months that are entirely in the past.
+  for (const m of Object.keys(up.months)) if (m < todayMonth) delete up.months[m];
+  up.loaded = up.loaded.filter((m) => m >= todayMonth);
+  if (up.end && up.end <= todayMonth) up.end = null;
+  // Only the current month is refreshed on the timer; later months are fetched once when
+  // loaded (their schedules rarely change) to keep auto-refresh light.
+  await loadUpcomingMonth(todayMonth);
 }
 
 async function loadNuggets() {
@@ -1279,7 +2023,7 @@ function renderUpcoming() {
   const nug = state.upcomingNuggets;
   $("filter-all").setAttribute("aria-pressed", nug ? "false" : "true");
   $("filter-nuggets").setAttribute("aria-pressed", nug ? "true" : "false");
-  $("upcoming-label").textContent = nug ? "Nuggets schedule" : "Next 7 days";
+  $("upcoming-label").textContent = nug ? "Nuggets schedule" : "Upcoming games";
 
   if (nug) {
     const entry = state.nuggets || readCache("nuggets");
@@ -1304,37 +2048,57 @@ function renderUpcoming() {
     return;
   }
 
-  const up = state.upcoming || readCache("upcoming");
-  if (up && !state.upcoming) state.upcoming = up;
-  const days = Array.from({ length: UPCOMING_DAYS }, (_, i) => addDays(today, i));
-  $("upcoming-caption").textContent = `${shortDayFmt.format(ymdAsUtcNoon(days[0]))} – ${shortDayFmt.format(ymdAsUtcNoon(days[days.length - 1]))}. All times MT. Nuggets games are highlighted.`;
-  if (!up) {
-    box.innerHTML = `<p class="placeholder card">Loading upcoming games…</p>`;
-    setUpdated("Loading…");
+  const up = upcomingState();
+  const todayMonth = today.slice(0, 7);
+  const loaded = up.loaded.filter((m) => m >= todayMonth && up.months[m]);
+  const lastLoaded = loaded[loaded.length - 1];
+  const shownDays = [];
+  const byDay = new Map();
+  for (const m of loaded) {
+    for (const g of up.months[m].games) {
+      if (!g.day || g.day < today) continue;
+      if (!byDay.has(g.day)) byDay.set(g.day, []);
+      if (!byDay.get(g.day).some((x) => x.id === g.id)) byDay.get(g.day).push(g);
+    }
+  }
+  shownDays.push(...[...byDay.keys()].sort());
+  const lastDay = shownDays[shownDays.length - 1];
+  $("upcoming-caption").textContent = lastDay
+    ? `${shortDayFmt.format(ymdAsUtcNoon(today))} – ${shortDayFmt.format(ymdAsUtcNoon(lastDay))}${nextUpcomingMonth() ? " so far" : ""}. All remaining scheduled games, grouped by day. All times MT. Nuggets games are highlighted.`
+    : "All remaining scheduled games, grouped by day. All times MT.";
+  if (!loaded.length) {
+    box.innerHTML = `<p class="placeholder card">${up.failed.length ? "Couldn't load upcoming games." : "Loading upcoming games…"}</p>`;
+    setUpdated(up.failed.length ? "Couldn't load upcoming games" : "Loading…");
+    setStatus("");
     return;
   }
-  box.innerHTML = days
-    .map((d) => {
-      const entry = up.days?.[d];
-      let body;
-      if (!entry) body = `<p class="placeholder card">Couldn't load this day yet.</p>`;
-      else if (!entry.games.length) body = `<p class="placeholder card small">No NBA games.</p>`;
-      else body = sortGames(entry.games).map((g) => upcomingRowHtml(g)).join("");
-      return `<section class="day-group"><h3 class="day-group-title">${esc(shortDayLabel(d, today))}</h3>${body}</section>`;
-    })
+  let html = shownDays
+    .map((d) => `<section class="day-group"><h3 class="day-group-title">${esc(shortDayLabel(d, today))}</h3>${sortGames(byDay.get(d)).map((g) => upcomingRowHtml(g)).join("")}</section>`)
     .join("");
+  if (!shownDays.length) html = `<p class="placeholder card">No more NBA games scheduled.</p>`;
+  const next = nextUpcomingMonth();
+  if (next) {
+    const failedNext = up.failed.includes(next);
+    html += `<div class="load-more" id="upcoming-more-sentinel">
+      <button type="button" class="btn load-more-btn" id="upcoming-more"${upcomingMoreBusy ? " disabled" : ""}>${upcomingMoreBusy ? "Loading…" : failedNext ? `Try again: ${monthLabel(next)}` : `Load more: ${monthLabel(next)}`}</button>
+    </div>`;
+  } else {
+    html += `<p class="end-note">End of the scheduled season.</p>`;
+  }
+  box.innerHTML = html;
+  watchUpcomingSentinel();
   const when = formatUpdated(up.fetchedAt);
-  const failed = (up.failed || []).length;
-  setUpdated(when ? `${failed ? "Last updated" : "Updated"} ${when}` : "");
-  setStatus(failed ? `Refresh failed or returned no data${failed === days.length ? "" : ` for ${failed} of ${days.length} days`}. Still showing the last good data${when ? ` from ${when}` : ""}.` : "");
+  const staleMonths = loaded.filter((m) => up.months[m].stale).length;
+  setUpdated(when ? `${staleMonths ? "Last updated" : "Updated"} ${when}` : "");
+  setStatus(staleMonths ? `Refresh failed or returned no data. Still showing the schedule from ${when}.` : "");
 }
 
 async function loadTransactions() {
   const prev = state.transactions || readCache("transactions");
   try {
-    const items = await fetchTransactions();
+    const { items, complete } = await fetchTransactions();
     if (shouldReplace(prev ? { games: prev.items } : null, items, true)) {
-      state.transactions = { items, fetchedAt: Date.now(), stale: false };
+      state.transactions = { items, complete, fetchedAt: Date.now(), stale: false };
       writeCache("transactions", state.transactions);
     } else if (prev) {
       state.transactions = { ...prev, stale: true };
@@ -1351,27 +2115,26 @@ function renderTransactions() {
   const nug = state.transactionsNuggets;
   $("tx-filter-all").setAttribute("aria-pressed", nug ? "false" : "true");
   $("tx-filter-nuggets").setAttribute("aria-pressed", nug ? "true" : "false");
-  $("tx-label").textContent = nug ? "Nuggets transactions · last 7 days" : "Transactions · last 7 days";
-  const days = Array.from({ length: TRANSACTION_DAYS }, (_, i) => addDays(today, i - (TRANSACTION_DAYS - 1)));
-  const range = `${shortDayFmt.format(ymdAsUtcNoon(days[0]))} – ${shortDayFmt.format(ymdAsUtcNoon(days[days.length - 1]))}`;
-  $("tx-caption").textContent = `${range}. Trades, signings, waivers and assignments from ESPN, newest first.${nug ? "" : " Nuggets moves are highlighted."}`;
+  $("tx-label").textContent = nug ? "Nuggets transactions" : "Transactions";
 
   const entry = state.transactions || readCache("transactions");
   if (entry && !state.transactions) state.transactions = entry;
   if (!entry) {
+    $("tx-caption").textContent = "Trades, signings, waivers and assignments from ESPN, newest first.";
     box.innerHTML = `<p class="placeholder card">Loading transactions…</p>`;
     setUpdated("Loading…");
     return;
   }
-  const week = transactionsInWindow(entry.items, today);
-  const shown = nug ? week.filter((tx) => tx.nuggets) : week;
+  const all = entry.items;
+  const shown = nug ? all.filter((tx) => tx.nuggets) : all;
+  const oldest = all.length ? all[all.length - 1].day : "";
+  const since = oldest ? ` since ${shortDayFmt.format(ymdAsUtcNoon(oldest))}${oldest.slice(0, 4) !== today.slice(0, 4) ? "" : `, ${today.slice(0, 4)}`}` : "";
+  $("tx-caption").textContent = `${shown.length} ${nug ? "Nuggets " : ""}move${shown.length === 1 ? "" : "s"}${since}. Trades, signings, waivers and assignments from ESPN, newest first.${nug ? "" : " Nuggets moves are highlighted."}`;
   if (!shown.length) {
     let msg;
     if (entry.missing) msg = "Couldn't load transactions.";
-    else if (nug) {
-      const last = entry.items.find((tx) => tx.nuggets);
-      msg = `No Nuggets transactions in the last 7 days.${last ? ` Most recent Nuggets move listed by ESPN: ${shortDayLabel(last.day, today)}: ${last.description}` : ""}`;
-    } else msg = "No NBA transactions listed for the last 7 days.";
+    else if (nug) msg = "No Nuggets transactions listed.";
+    else msg = "No NBA transactions listed.";
     box.innerHTML = `<p class="placeholder card">${esc(msg)}</p>`;
   } else {
     box.innerHTML = transactionsHtml(shown, today);
@@ -1379,6 +2142,60 @@ function renderTransactions() {
   const when = formatUpdated(entry.fetchedAt);
   setUpdated(when ? `${entry.stale ? "Last updated" : "Updated"} ${when}` : "Couldn't load transactions");
   setStatus(entry.stale && !entry.missing ? `Refresh failed or returned no data. Still showing the transactions from ${when}.` : "");
+}
+
+// Each news list (league-wide, Nuggets feed) is cached separately under "news" / "news:nuggets".
+async function loadNewsList(nuggets) {
+  const key = nuggets ? "news:nuggets" : "news";
+  const slot = nuggets ? "newsTeam" : "news";
+  const prev = state[slot] || readCache(key);
+  try {
+    const items = await fetchNews(nuggets);
+    if (shouldReplace(prev ? { games: prev.items } : null, items, true)) {
+      state[slot] = { items, fetchedAt: Date.now(), stale: false };
+      writeCache(key, state[slot]);
+    } else if (prev) {
+      state[slot] = { ...prev, stale: true };
+    }
+  } catch {
+    if (prev) state[slot] = { ...prev, stale: true };
+    else state[slot] = { items: [], fetchedAt: 0, stale: true, missing: true };
+  }
+}
+
+function loadNews() {
+  return loadNewsList(state.newsNuggets);
+}
+
+function renderNews() {
+  const box = $("news");
+  const nug = state.newsNuggets;
+  $("news-filter-all").setAttribute("aria-pressed", nug ? "false" : "true");
+  $("news-filter-nuggets").setAttribute("aria-pressed", nug ? "true" : "false");
+  $("news-label").textContent = nug ? "Nuggets news" : "NBA news";
+  $("news-caption").textContent = nug
+    ? "Recent ESPN stories about the Nuggets, newest first. Times MT."
+    : "Recent ESPN stories, newest first. Times MT. Stories about the Nuggets are highlighted.";
+
+  const key = nug ? "news:nuggets" : "news";
+  const slot = nug ? "newsTeam" : "news";
+  const entry = state[slot] || readCache(key);
+  if (entry && !state[slot]) state[slot] = entry;
+  if (!entry) {
+    box.innerHTML = `<p class="placeholder card">Loading news…</p>`;
+    setUpdated("Loading…");
+    return;
+  }
+  const items = nug ? entry.items.filter((a) => a.nuggets) : entry.items;
+  if (!items.length) {
+    box.innerHTML = `<p class="placeholder card">${entry.missing ? "Couldn't load news." : nug ? "No Nuggets news listed right now." : "No NBA news listed right now."}</p>`;
+  } else {
+    const now = Date.now();
+    box.innerHTML = `<div class="news-list">${items.map((a) => newsItemHtml(a, now, { showBadge: !nug })).join("")}</div>`;
+  }
+  const when = formatUpdated(entry.fetchedAt);
+  setUpdated(when ? `${entry.stale ? "Last updated" : "Updated"} ${when}` : "Couldn't load news");
+  setStatus(entry.stale && !entry.missing ? `Refresh failed or returned no data. Still showing the news from ${when}.` : "");
 }
 
 function renderTabs() {
@@ -1399,26 +2216,28 @@ function renderTabs() {
   $("view-scores").hidden = state.view !== "scores";
   $("view-upcoming").hidden = state.view !== "upcoming";
   $("view-transactions").hidden = state.view !== "transactions";
+  $("view-news").hidden = state.view !== "news";
 }
 
 function render() {
   renderTabs();
   if (state.view === "scores") renderScores();
   else if (state.view === "transactions") renderTransactions();
+  else if (state.view === "news") renderNews();
   else renderUpcoming();
 }
 
 function currentGamesForRefresh() {
   if (state.view === "scores") return getDayEntry(state.day)?.games || [];
   if (state.upcomingNuggets) return state.nuggets?.games || [];
-  return Object.values(state.upcoming?.days || {}).flatMap((d) => d.games || []);
+  return Object.values(state.upcoming?.months || {}).flatMap((m) => m.games || []);
 }
 
 function scheduleNext() {
   clearTimeout(state.timer);
   const openGame = modalState.open ? findGameById(modalState.id) || modalState.game : null;
   const live = hasLive(currentGamesForRefresh()) || openGame?.state === "in" || (modalState.open && currentSummaryEntry()?.summary?.state === "in");
-  const ms = live ? LIVE_REFRESH_MS : IDLE_REFRESH_MS;
+  const ms = state.view === "news" ? NEWS_REFRESH_MS : live ? LIVE_REFRESH_MS : IDLE_REFRESH_MS;
   state.timer = setTimeout(() => refresh(), ms);
 }
 
@@ -1435,6 +2254,8 @@ async function refresh() {
       await loadDay(state.day);
     } else if (state.view === "transactions") {
       await loadTransactions();
+    } else if (state.view === "news") {
+      await loadNews();
     } else if (state.upcomingNuggets) {
       await loadNuggets();
     } else {
@@ -1505,12 +2326,30 @@ function boot() {
     writeHash();
     render();
   });
+  $("news-filter-all").addEventListener("click", () => {
+    if (!state.newsNuggets) return;
+    state.newsNuggets = false;
+    writeHash();
+    render();
+    refresh();
+  });
+  $("news-filter-nuggets").addEventListener("click", () => {
+    if (state.newsNuggets) return;
+    state.newsNuggets = true;
+    writeHash();
+    render();
+    refresh();
+  });
   $("games").addEventListener("click", (e) => {
     const btn = e.target.closest(".game-main");
     if (!btn) return;
     openGameModal(btn.closest(".game").dataset.id, btn);
   });
   $("upcoming").addEventListener("click", (e) => {
+    if (e.target.closest("#upcoming-more")) {
+      loadMoreUpcoming();
+      return;
+    }
     const btn = e.target.closest(".up-open");
     if (!btn) return;
     openGameModal(btn.closest(".up-row").dataset.id, btn);
@@ -1535,9 +2374,46 @@ function boot() {
     refresh();
   });
   window.addEventListener("popstate", () => {
-    // Back button closes the game panel instead of leaving the page.
-    if (modalState.open) closeGameModal({ fromPop: true });
+    // Back button closes the top panel (player over team over game) instead of leaving the page.
+    if (entityStack.length) popEntityPanel();
+    else if (modalState.open) closeGameModal({ fromPop: true });
   });
+  const entityModal = $("entity-modal");
+  $("em-close").addEventListener("click", () => requestCloseEntityPanel());
+  entityModal.addEventListener("click", (e) => {
+    if (e.target === entityModal) requestCloseEntityPanel();
+  });
+  entityModal.addEventListener("cancel", (e) => {
+    // Esc: close only this panel through history so the stack stays in sync.
+    e.preventDefault();
+    requestCloseEntityPanel();
+  });
+  entityModal.addEventListener("close", () => {
+    if (entityStack.length) requestCloseEntityPanel();
+  });
+
+  // Team and player links anywhere on the page (including inside game cards, which are buttons).
+  const entityFromEvent = (target) => {
+    const el = target.closest?.("[data-player-id], [data-team-id]");
+    if (!el) return null;
+    if (el.dataset.playerId) return { kind: "player", id: el.dataset.playerId, el };
+    return { kind: "team", id: el.dataset.teamId, el };
+  };
+  document.addEventListener("click", (e) => {
+    const hit = entityFromEvent(e.target);
+    if (!hit) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openEntityPanel(hit.kind, hit.id, hit.el);
+  }, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const hit = entityFromEvent(e.target);
+    if (!hit || e.target !== hit.el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openEntityPanel(hit.kind, hit.id, hit.el);
+  }, true);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") refresh();
   });

@@ -33,8 +33,9 @@
     <nav class="tabs" aria-label="Views">
       <div class="tabs-inner" role="tablist">
         <button type="button" role="tab" id="tab-scores" class="tab" data-view="scores" aria-controls="view-scores" aria-selected="true">Scores</button>
-        <button type="button" role="tab" id="tab-upcoming" class="tab" data-view="upcoming" aria-controls="view-upcoming" aria-selected="false">Upcoming <span class="tab-sub">7 days</span></button>
-        <button type="button" role="tab" id="tab-transactions" class="tab" data-view="transactions" aria-controls="view-transactions" aria-selected="false">Transactions <span class="tab-sub">7 days</span></button>
+        <button type="button" role="tab" id="tab-upcoming" class="tab" data-view="upcoming" aria-controls="view-upcoming" aria-selected="false">Upcoming</button>
+        <button type="button" role="tab" id="tab-transactions" class="tab" data-view="transactions" aria-controls="view-transactions" aria-selected="false">Transactions</button>
+        <button type="button" role="tab" id="tab-news" class="tab" data-view="news" aria-controls="view-news" aria-selected="false">News</button>
       </div>
     </nav>
   </header>
@@ -61,7 +62,7 @@
     <section id="view-upcoming" role="tabpanel" aria-labelledby="tab-upcoming" hidden>
       <div class="upcoming-head">
         <div>
-          <h2 id="upcoming-label">Next 7 days</h2>
+          <h2 id="upcoming-label">Upcoming games</h2>
           <p id="upcoming-caption" class="caption">All times Mountain Time (MT).</p>
         </div>
         <div class="segmented" role="group" aria-label="Upcoming filter">
@@ -77,7 +78,7 @@
     <section id="view-transactions" role="tabpanel" aria-labelledby="tab-transactions" hidden>
       <div class="upcoming-head">
         <div>
-          <h2 id="tx-label">Transactions · last 7 days</h2>
+          <h2 id="tx-label">Transactions</h2>
           <p id="tx-caption" class="caption">Trades, signings, waivers and assignments, newest first.</p>
         </div>
         <div class="segmented" role="group" aria-label="Transactions filter">
@@ -89,10 +90,26 @@
         <p class="placeholder card">Loading transactions…</p>
       </div>
     </section>
+
+    <section id="view-news" role="tabpanel" aria-labelledby="tab-news" hidden>
+      <div class="upcoming-head">
+        <div>
+          <h2 id="news-label">NBA news</h2>
+          <p id="news-caption" class="caption">Recent ESPN stories, newest first. Times MT.</p>
+        </div>
+        <div class="segmented" role="group" aria-label="News filter">
+          <button type="button" id="news-filter-all" class="seg" aria-pressed="true">All</button>
+          <button type="button" id="news-filter-nuggets" class="seg" aria-pressed="false">Nuggets only</button>
+        </div>
+      </div>
+      <div id="news">
+        <p class="placeholder card">Loading news…</p>
+      </div>
+    </section>
   </main>
 
   <footer>
-    <p>Scores, schedules, TV listings and transactions from <a href="https://www.espn.com/nba/scoreboard" rel="noopener noreferrer">ESPN</a>. Times are Mountain Time (Denver). Tap or click a game for the box score, team stats and line score.</p>
+    <p>Scores, schedules, TV listings, transactions and news from <a href="https://www.espn.com/nba/scoreboard" rel="noopener noreferrer">ESPN</a>. Times are Mountain Time (Denver). Tap or click a game for the box score, team stats and line score.</p>
     <p>ESPN often doesn't list the Nuggets' local TV home, Altitude Sports (some games also air free on KTVD My20 and 9NEWS), so a Nuggets game with no Nuggets broadcast listed may still be on Altitude.</p>
     <p>Unofficial page, not affiliated with the NBA or ESPN.</p>
   </footer>
@@ -108,6 +125,19 @@
         </button>
       </header>
       <div id="gm-body" class="gm-body"></div>
+    </div>
+  </dialog>
+
+  <dialog id="entity-modal" class="modal entity-modal" aria-labelledby="em-title">
+    <div class="gm-panel">
+      <header class="gm-head">
+        <h2 id="em-title" class="gm-title">Team</h2>
+        <button type="button" id="em-close" class="btn gm-close" aria-label="Close">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>
+          <span>Close</span>
+        </button>
+      </header>
+      <div id="em-body" class="gm-body"></div>
     </div>
   </dialog>
 
