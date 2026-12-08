@@ -121,7 +121,8 @@ h1 {
 
 .icon-btn { padding: 0.45rem; width: 2.5rem; height: 2.5rem; }
 
-.tabs { max-width: var(--max); margin: 0 auto; padding: 0 1.25rem; }
+.tabs { max-width: var(--max); margin: 0 auto; padding: 0 1.25rem; overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
 .tabs-inner { display: flex; gap: 0.25rem; }
 .tab {
   border: 0;
@@ -132,6 +133,7 @@ h1 {
   padding: 0.55rem 0.8rem;
   border-bottom: 3px solid transparent;
   cursor: pointer;
+  white-space: nowrap;
 }
 .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
 .tab-sub { font-weight: 500; font-size: 0.8rem; color: var(--faint); }
@@ -400,6 +402,25 @@ h2 {
 .up-opp { font-weight: 650; }
 .at { color: var(--muted); font-weight: 600; }
 
+/* Transactions */
+.tx-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+.tx-row {
+  display: grid;
+  grid-template-columns: 3.25rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.5rem 0.9rem;
+  padding: 0.7rem 0.9rem;
+}
+.tx-team { display: flex; flex-direction: column; align-items: center; gap: 0.1rem; }
+.tx-team .logo { width: 2rem; height: 2rem; }
+.tx-abbr { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.03em; color: var(--muted); }
+.tx-desc { margin: 0; line-height: 1.4; }
+.tx-row.nuggets {
+  border-color: var(--nug-border);
+  background: linear-gradient(0deg, var(--nug-bg), var(--nug-bg)), var(--surface);
+  box-shadow: inset 4px 0 0 var(--nug-gold), var(--shadow);
+}
+
 a { color: var(--accent); }
 a:hover { text-decoration: underline; }
 
@@ -413,6 +434,12 @@ footer p { margin: 0.35rem 0; }
 }
 
 @media (max-width: 520px) {
+  .tx-row { grid-template-columns: 2.75rem minmax(0, 1fr); padding: 0.6rem 0.75rem; }
+  .tx-row .badge { grid-column: 2; justify-self: start; }
+  .tab { padding-left: 0.45rem; padding-right: 0.45rem; }
+  .tab-sub { display: none; }
+  .tabs-inner { gap: 0.1rem; }
+
   h1 { font-size: 1.2rem; }
   .top-inner { padding: 0.8rem 1rem 0.4rem; }
   .tabs { padding: 0 1rem; }
@@ -645,4 +672,8 @@ html.modal-open, html.modal-open body { overflow: hidden; }
   .gm-team-name { font-size: 0.92rem; }
   .box-table .pl, .line-table .pl { min-width: 7.8rem; }
   .box-table th, .box-table td { padding: 0.4rem 0.45rem; }
+}
+
+@media (max-width: 380px) {
+  .tab { font-size: 0.9rem; padding-left: 0.35rem; padding-right: 0.35rem; }
 }

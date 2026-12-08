@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NBA Scores</title>
-  <meta name="description" content="NBA scores, upcoming games and TV listings in Mountain Time, with Nuggets games first.">
+  <meta name="description" content="NBA scores, upcoming games, TV listings and weekly transactions in Mountain Time, with Nuggets games first.">
   <meta name="theme-color" content="#eef2f6" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0e1318" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -34,6 +34,7 @@
       <div class="tabs-inner" role="tablist">
         <button type="button" role="tab" id="tab-scores" class="tab" data-view="scores" aria-controls="view-scores" aria-selected="true">Scores</button>
         <button type="button" role="tab" id="tab-upcoming" class="tab" data-view="upcoming" aria-controls="view-upcoming" aria-selected="false">Upcoming <span class="tab-sub">7 days</span></button>
+        <button type="button" role="tab" id="tab-transactions" class="tab" data-view="transactions" aria-controls="view-transactions" aria-selected="false">Transactions <span class="tab-sub">7 days</span></button>
       </div>
     </nav>
   </header>
@@ -72,10 +73,26 @@
         <p class="placeholder card">Loading upcoming games…</p>
       </div>
     </section>
+
+    <section id="view-transactions" role="tabpanel" aria-labelledby="tab-transactions" hidden>
+      <div class="upcoming-head">
+        <div>
+          <h2 id="tx-label">Transactions · last 7 days</h2>
+          <p id="tx-caption" class="caption">Trades, signings, waivers and assignments, newest first.</p>
+        </div>
+        <div class="segmented" role="group" aria-label="Transactions filter">
+          <button type="button" id="tx-filter-all" class="seg" aria-pressed="true">All teams</button>
+          <button type="button" id="tx-filter-nuggets" class="seg" aria-pressed="false">Nuggets only</button>
+        </div>
+      </div>
+      <div id="transactions">
+        <p class="placeholder card">Loading transactions…</p>
+      </div>
+    </section>
   </main>
 
   <footer>
-    <p>Scores, schedules and TV listings from <a href="https://www.espn.com/nba/scoreboard" rel="noopener noreferrer">ESPN</a>. Times are Mountain Time (Denver). Tap or click a game for the box score, team stats and line score.</p>
+    <p>Scores, schedules, TV listings and transactions from <a href="https://www.espn.com/nba/scoreboard" rel="noopener noreferrer">ESPN</a>. Times are Mountain Time (Denver). Tap or click a game for the box score, team stats and line score.</p>
     <p>ESPN often doesn't list the Nuggets' local TV home, Altitude Sports (some games also air free on KTVD My20 and 9NEWS), so a Nuggets game with no Nuggets broadcast listed may still be on Altitude.</p>
     <p>Unofficial page, not affiliated with the NBA or ESPN.</p>
   </footer>

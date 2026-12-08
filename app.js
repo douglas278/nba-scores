@@ -6,7 +6,11 @@ export const NUGGETS_ID = "7";
 export const SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard";
 export const NUGGETS_SCHEDULE_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/7/schedule";
 export const SUMMARY_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary";
+export const TRANSACTIONS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/transactions";
 export const UPCOMING_DAYS = 7;
+export const TRANSACTION_DAYS = 7;
+const TRANSACTION_PAGE_SIZE = 200;
+const TRANSACTION_MAX_PAGES = 3;
 export const LIVE_REFRESH_MS = 30 * 1000;
 export const IDLE_REFRESH_MS = 5 * 60 * 1000;
 export const CACHE_PREFIX = "nba-scores:v1:";
@@ -443,6 +447,94 @@ export function periodHeader(i) {
   return i === 4 ? "OT" : `${i - 3}OT`;
 }
 
+// ---------------------------------------------------------------- transactions
+
+const pacificDayFmt = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit" });
+
+// ESPN stamps each transaction at midnight Pacific on the day it happened, so read the
+// date in Pacific time. Mountain is one hour ahead, so the calendar date is the same.
+function pacificYmd(date) {
+  const p = Object.fromEntries(pacificDayFmt.formatToParts(date).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+function txTeam(t) {
+  if (!t) return null;
+  return {
+    id: String(t.id ?? ""),
+    abbr: t.abbreviation || "",
+    name: t.displayName || t.name || "",
+    short: t.name || t.abbreviation || "",
+    logo: logoFor(t, false),
+    logoDark: logoFor(t, true),
+  };
+}
+
+export function involvesNuggets(tx) {
+  return tx.team?.id === NUGGETS_ID || tx.team?.abbr === "DEN" || /\b(Denver|Nuggets)\b/.test(tx.description || "");
+}
+
+export function parseTransactions(json) {
+  if (!json || !Array.isArray(json.transactions)) return { ok: false, items: [], pageCount: 0 };
+  const items = [];
+  for (const t of json.transactions) {
+    const d = new Date(t?.date);
+    const desc = typeof t?.description === "string" ? t.description.trim() : "";
+    if (!desc || Number.isNaN(d.getTime())) continue;
+    const item = { date: d.toISOString(), day: pacificYmd(d), team: txTeam(t.team), description: desc };
+    item.nuggets = involvesNuggets(item);
+    items.push(item);
+  }
+  return { ok: true, items, pageCount: Number(json.pageCount) || 1 };
+}
+
+function txKey(tx) {
+  return `${tx.date}|${tx.team?.id || ""}|${tx.description}`;
+}
+
+// Newest first; ties keep ESPN's order. Drops exact duplicates.
+export function mergeTransactions(lists) {
+  const seen = new Set();
+  const out = [];
+  for (const tx of lists.flat()) {
+    const k = txKey(tx);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(tx);
+  }
+  return out
+    .map((tx, i) => [tx, i])
+    .sort((a, b) => (a[0].date < b[0].date ? 1 : a[0].date > b[0].date ? -1 : a[1] - b[1]))
+    .map(([tx]) => tx);
+}
+
+// The last N days including today, in MT.
+export function transactionsInWindow(items, todayYmd, days = TRANSACTION_DAYS) {
+  const start = addDays(todayYmd, -(days - 1));
+  return items.filter((tx) => tx.day >= start && tx.day <= todayYmd);
+}
+
+// One page of 200 goes back several months, which is plenty for the last week and for
+// finding the Nuggets' most recent move. If it doesn't reach the start of the week
+// (very busy offseason), fetch more pages.
+export async function fetchTransactions({ todayYmd = denverYmd() } = {}) {
+  const first = parseTransactions(await fetchJson(`${TRANSACTIONS_URL}?limit=${TRANSACTION_PAGE_SIZE}`));
+  if (!first.ok) throw new Error("Unexpected data");
+  const lists = [first.items];
+  const start = addDays(todayYmd, -(TRANSACTION_DAYS - 1));
+  const oldest = () => mergeTransactions(lists).at(-1)?.day || "";
+  const pages = Math.min(first.pageCount, TRANSACTION_MAX_PAGES);
+  for (let page = 2; page <= pages && oldest() > start; page++) {
+    try {
+      const more = parseTransactions(await fetchJson(`${TRANSACTIONS_URL}?limit=${TRANSACTION_PAGE_SIZE}&page=${page}`));
+      if (more.ok) lists.push(more.items);
+    } catch {
+      break;
+    }
+  }
+  return mergeTransactions(lists);
+}
+
 // ---------------------------------------------------------------- fetch
 
 function sleep(ms) {
@@ -498,7 +590,7 @@ export function readCache(key, storage = storageOrNull()) {
     const raw = storage.getItem(CACHE_PREFIX + key);
     if (!raw) return null;
     const data = JSON.parse(raw);
-    return data && (Array.isArray(data.games) || data.summary) ? data : null;
+    return data && (Array.isArray(data.games) || data.summary || Array.isArray(data.items)) ? data : null;
   } catch {
     return null;
   }
@@ -825,6 +917,35 @@ export function modalHeaderHtml(g, sum) {
 
 // ---------------------------------------------------------------- game modal state
 
+function txTeamHtml(team) {
+  if (!team) return `<div class="tx-team"><span class="logo logo-empty" aria-hidden="true">?</span></div>`;
+  return `<div class="tx-team"><span role="img" aria-label="${esc(team.name)}" title="${esc(team.name)}">${logoHtml(team)}</span><span class="tx-abbr" aria-hidden="true">${esc(team.abbr)}</span></div>`;
+}
+
+export function transactionRowHtml(tx) {
+  return `<li class="tx-row card${tx.nuggets ? " nuggets" : ""}">
+    ${txTeamHtml(tx.team)}
+    <p class="tx-desc">${esc(tx.description)}</p>
+    ${tx.nuggets ? `<span class="badge">Nuggets</span>` : ""}
+  </li>`;
+}
+
+// Newest day first; within a day, ESPN's order (already newest first).
+export function groupTransactionsByDay(items) {
+  const map = new Map();
+  for (const tx of items) {
+    if (!map.has(tx.day)) map.set(tx.day, []);
+    map.get(tx.day).push(tx);
+  }
+  return [...map.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1));
+}
+
+export function transactionsHtml(items, todayYmd) {
+  return groupTransactionsByDay(items)
+    .map(([d, list]) => `<section class="day-group"><h3 class="day-group-title">${esc(dayLabel(d, todayYmd))}</h3><ul class="tx-list">${list.map(transactionRowHtml).join("")}</ul></section>`)
+    .join("");
+}
+
 const modalState = {
   open: false,
   id: null,
@@ -1006,6 +1127,8 @@ const state = {
   days: new Map(), // ymd -> { games, fetchedAt, stale }
   upcoming: null, // { days: { ymd: {games, fetchedAt} }, failed: [ymd] }
   nuggets: null, // { games, fetchedAt }
+  transactionsNuggets: false,
+  transactions: null, // { items, fetchedAt, stale }
   timer: null,
   busy: false,
 };
@@ -1032,6 +1155,9 @@ function readHash() {
   if (view === "upcoming" || view === "nuggets") {
     state.view = "upcoming";
     state.upcomingNuggets = view === "nuggets";
+  } else if (view === "transactions" || view === "transactions-nuggets") {
+    state.view = "transactions";
+    state.transactionsNuggets = view === "transactions-nuggets";
   } else {
     state.view = "scores";
     if (/^\d{4}-\d{2}-\d{2}$/.test(arg || "")) {
@@ -1044,6 +1170,7 @@ function readHash() {
 function writeHash() {
   let h = "#scores";
   if (state.view === "upcoming") h = state.upcomingNuggets ? "#nuggets" : "#upcoming";
+  else if (state.view === "transactions") h = state.transactionsNuggets ? "#transactions-nuggets" : "#transactions";
   else if (!state.followToday) h = `#scores/${state.day}`;
   if (location.hash !== h) history.replaceState(null, "", h);
 }
@@ -1202,19 +1329,82 @@ function renderUpcoming() {
   setStatus(failed ? `Refresh failed or returned no data${failed === days.length ? "" : ` for ${failed} of ${days.length} days`}. Still showing the last good data${when ? ` from ${when}` : ""}.` : "");
 }
 
+async function loadTransactions() {
+  const prev = state.transactions || readCache("transactions");
+  try {
+    const items = await fetchTransactions();
+    if (shouldReplace(prev ? { games: prev.items } : null, items, true)) {
+      state.transactions = { items, fetchedAt: Date.now(), stale: false };
+      writeCache("transactions", state.transactions);
+    } else if (prev) {
+      state.transactions = { ...prev, stale: true };
+    }
+  } catch {
+    if (prev) state.transactions = { ...prev, stale: true };
+    else state.transactions = { items: [], fetchedAt: 0, stale: true, missing: true };
+  }
+}
+
+function renderTransactions() {
+  const today = denverYmd();
+  const box = $("transactions");
+  const nug = state.transactionsNuggets;
+  $("tx-filter-all").setAttribute("aria-pressed", nug ? "false" : "true");
+  $("tx-filter-nuggets").setAttribute("aria-pressed", nug ? "true" : "false");
+  $("tx-label").textContent = nug ? "Nuggets transactions · last 7 days" : "Transactions · last 7 days";
+  const days = Array.from({ length: TRANSACTION_DAYS }, (_, i) => addDays(today, i - (TRANSACTION_DAYS - 1)));
+  const range = `${shortDayFmt.format(ymdAsUtcNoon(days[0]))} – ${shortDayFmt.format(ymdAsUtcNoon(days[days.length - 1]))}`;
+  $("tx-caption").textContent = `${range}. Trades, signings, waivers and assignments from ESPN, newest first.${nug ? "" : " Nuggets moves are highlighted."}`;
+
+  const entry = state.transactions || readCache("transactions");
+  if (entry && !state.transactions) state.transactions = entry;
+  if (!entry) {
+    box.innerHTML = `<p class="placeholder card">Loading transactions…</p>`;
+    setUpdated("Loading…");
+    return;
+  }
+  const week = transactionsInWindow(entry.items, today);
+  const shown = nug ? week.filter((tx) => tx.nuggets) : week;
+  if (!shown.length) {
+    let msg;
+    if (entry.missing) msg = "Couldn't load transactions.";
+    else if (nug) {
+      const last = entry.items.find((tx) => tx.nuggets);
+      msg = `No Nuggets transactions in the last 7 days.${last ? ` Most recent Nuggets move listed by ESPN: ${shortDayLabel(last.day, today)}: ${last.description}` : ""}`;
+    } else msg = "No NBA transactions listed for the last 7 days.";
+    box.innerHTML = `<p class="placeholder card">${esc(msg)}</p>`;
+  } else {
+    box.innerHTML = transactionsHtml(shown, today);
+  }
+  const when = formatUpdated(entry.fetchedAt);
+  setUpdated(when ? `${entry.stale ? "Last updated" : "Updated"} ${when}` : "Couldn't load transactions");
+  setStatus(entry.stale && !entry.missing ? `Refresh failed or returned no data. Still showing the transactions from ${when}.` : "");
+}
+
 function renderTabs() {
   for (const b of document.querySelectorAll(".tab")) {
     const on = b.dataset.view === state.view;
     b.setAttribute("aria-selected", on ? "true" : "false");
     b.tabIndex = on ? 0 : -1;
+    // On narrow phones the tab strip can scroll; keep the selected tab visible.
+    if (on) {
+      const strip = b.closest(".tabs");
+      if (strip && strip.scrollWidth > strip.clientWidth) {
+        const left = b.offsetLeft - strip.offsetLeft;
+        if (left < strip.scrollLeft) strip.scrollLeft = left;
+        else if (left + b.offsetWidth > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = left + b.offsetWidth - strip.clientWidth;
+      }
+    }
   }
   $("view-scores").hidden = state.view !== "scores";
   $("view-upcoming").hidden = state.view !== "upcoming";
+  $("view-transactions").hidden = state.view !== "transactions";
 }
 
 function render() {
   renderTabs();
   if (state.view === "scores") renderScores();
+  else if (state.view === "transactions") renderTransactions();
   else renderUpcoming();
 }
 
@@ -1243,6 +1433,8 @@ async function refresh() {
     if (state.followToday && state.view === "scores") state.day = today;
     if (state.view === "scores") {
       await loadDay(state.day);
+    } else if (state.view === "transactions") {
+      await loadTransactions();
     } else if (state.upcomingNuggets) {
       await loadNuggets();
     } else {
@@ -1300,6 +1492,18 @@ function boot() {
     writeHash();
     render();
     refresh();
+  });
+  $("tx-filter-all").addEventListener("click", () => {
+    if (!state.transactionsNuggets) return;
+    state.transactionsNuggets = false;
+    writeHash();
+    render();
+  });
+  $("tx-filter-nuggets").addEventListener("click", () => {
+    if (state.transactionsNuggets) return;
+    state.transactionsNuggets = true;
+    writeHash();
+    render();
   });
   $("games").addEventListener("click", (e) => {
     const btn = e.target.closest(".game-main");
