@@ -67,10 +67,101 @@ html, body {
   position: sticky;
   top: 0;
   z-index: 5;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  backdrop-filter: blur(10px);
+  background: var(--bg);
   border-bottom: 1px solid var(--border);
 }
+
+/* Mountain header (inline SVG, no external images). Colors per scheme. */
+:root {
+  --sky-top: #5aa6e6;
+  --sky-bottom: #cfe7fa;
+  --sun: #fff4c2;
+  --cloud: rgba(255, 255, 255, 0.75);
+  --mt-far: #9db8d6;
+  --mt-mid: #5f82ab;
+  --mt-near: #2f4d72;
+  --mt-snow: #ffffff;
+  --mt-edge: #2f4d72;
+  --hero-text: #0d1f36;
+  --hero-muted: #233a57;
+  --hero-shadow: 0 1px 0 rgba(255, 255, 255, 0.6), 0 0 8px rgba(226, 241, 253, 0.85), 0 0 18px rgba(226, 241, 253, 0.7);
+  --hero-tab: #1d3452;
+  --hero-tab-on: #0a1a2e;
+  --hero-accent: #0b4f9e;
+  --hero-scrim: rgba(226, 241, 253, 0.55);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --sky-top: #0a1730;
+    --sky-bottom: #1d3557;
+    --sun: #e9eef7;
+    --cloud: rgba(200, 215, 235, 0.18);
+    --mt-far: #2c4a70;
+    --mt-mid: #1d3656;
+    --mt-near: #0f2138;
+    --mt-snow: #c9d9ec;
+    --mt-edge: #0a1728;
+    --hero-text: #f4f8fc;
+    --hero-muted: #d3deeb;
+    --hero-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 10px rgba(4, 10, 22, 0.9), 0 0 22px rgba(4, 10, 22, 0.7);
+    --hero-tab: #d3deeb;
+    --hero-tab-on: #ffffff;
+    --hero-accent: #8fc0f5;
+    --hero-scrim: rgba(8, 18, 36, 0.45);
+  }
+}
+.mountains {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  pointer-events: none;
+}
+/* Phones: the hero is narrower than the artwork, so zoom in (anchored at the bottom)
+   to bring the peaks up toward the heading instead of leaving a big empty sky. */
+@media (max-width: 760px) {
+  .mountains { transform: scale(1.45); transform-origin: 70% 100%; }
+}
+.mountains .sky-top { stop-color: var(--sky-top); }
+.mountains .sky-bottom { stop-color: var(--sky-bottom); }
+.mountains .sun { fill: var(--sun); opacity: 0.9; }
+.mountains .clouds { fill: var(--cloud); }
+.mountains .range-far { fill: var(--mt-far); }
+.mountains .range-mid { fill: var(--mt-mid); }
+.mountains .range-near { fill: var(--mt-near); }
+.mountains .snow { fill: var(--mt-snow); opacity: 0.95; }
+/* Soft wash on the left keeps the heading readable over peaks. */
+.top::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--hero-scrim) 0%, var(--hero-scrim) 28%, transparent 62%);
+}
+.top .top-inner, .top .tabs { position: relative; }
+.top h1 { color: var(--hero-text); text-shadow: var(--hero-shadow); }
+.top .updated { color: var(--hero-muted); text-shadow: var(--hero-shadow); }
+/* Tabs keep the page background; the mountains fill only the hero area above them. */
+.hero {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  min-height: 10.5rem;
+  display: flex;
+  align-items: center;
+}
+.hero .top-inner { width: 100%; }
+.top .tabs {
+  background: var(--bg);
+  border-top: 1px solid color-mix(in srgb, var(--mt-edge) 35%, transparent);
+}
+.top .refresh {
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  border-color: color-mix(in srgb, var(--border) 70%, transparent);
+}
+.top-inner { padding-top: 1.3rem; padding-bottom: 0.7rem; }
 
 .top-inner {
   max-width: var(--max);
@@ -138,7 +229,7 @@ h1 {
 .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
 .tab-sub { font-weight: 500; font-size: 0.8rem; color: var(--faint); }
 
-main, footer {
+main {
   max-width: var(--max);
   margin: 0 auto;
   padding: 0 1.25rem;
@@ -152,7 +243,7 @@ h2 {
   font-weight: 650;
 }
 
-.caption, footer {
+.caption {
   color: var(--muted);
   font-size: 0.9rem;
 }
@@ -470,8 +561,6 @@ a.news-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2
 a { color: var(--accent); }
 a:hover { text-decoration: underline; }
 
-footer { padding: 1rem 1.25rem 2.5rem; }
-footer p { margin: 0.35rem 0; }
 
 @media (max-width: 760px) {
   .up-match.two { flex-direction: column; align-items: flex-start; row-gap: 0.3rem; }
@@ -492,7 +581,7 @@ footer p { margin: 0.35rem 0; }
   h1 { font-size: 1.2rem; }
   .top-inner { padding: 0.8rem 1rem 0.4rem; }
   .tabs { padding: 0 1rem; }
-  main, footer { padding-left: 1rem; padding-right: 1rem; }
+  main { padding-left: 1rem; padding-right: 1rem; }
   .refresh-label { display: none; }
   .refresh { padding: 0.5rem; width: 2.5rem; height: 2.5rem; }
   .games { grid-template-columns: 1fr; }
@@ -797,4 +886,18 @@ html.modal-open, html.modal-open body { overflow: hidden; }
 @media (max-width: 760px) {
   .up-match.two .up-team { max-width: 100%; min-width: 0; }
   .up-match.two .up-names { min-width: 0; flex-wrap: wrap; }
+}
+
+main { padding-bottom: 2rem; }
+@media (max-width: 520px) {
+  .top-inner { padding-top: 1rem; padding-bottom: 0.5rem; }
+  .top h1 { font-size: 1.25rem; }
+}
+
+@media (max-width: 760px) {
+  .hero { min-height: 8.75rem; }
+}
+@media (max-width: 380px) {
+  .hero { min-height: 8rem; }
+  .top h1 { font-size: 1.15rem; }
 }

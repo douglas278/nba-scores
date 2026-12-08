@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NBA Scores</title>
+  <title>NBA</title>
   <meta name="description" content="NBA scores, upcoming games, TV listings and weekly transactions in Mountain Time, with Nuggets games first.">
   <meta name="theme-color" content="#eef2f6" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0e1318" media="(prefers-color-scheme: dark)">
@@ -17,9 +17,33 @@
 <body>
   <a class="skip" href="#main">Skip to scores</a>
   <header class="top">
+   <div class="hero">
+    <svg class="mountains" viewBox="0 0 1440 340" preserveAspectRatio="xMidYMax slice" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="mt-sky" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" class="sky-top"/>
+          <stop offset="0.6" class="sky-bottom"/>
+          <stop offset="1" class="sky-bottom"/>
+        </linearGradient>
+      </defs>
+      <rect width="1440" height="340" fill="url(#mt-sky)"/>
+      <circle class="sun" cx="1040" cy="214" r="26"/>
+      <g class="clouds">
+        <path d="M470 206 q8 -16 30 -13 q10 -15 32 -9 q16 -11 32 1 q20 -3 22 13 l-116 0 Z"/>
+        <path d="M130 214 q7 -14 26 -11 q9 -13 27 -8 q14 -9 27 1 q17 -2 19 11 l-99 0 Z"/>
+      </g>
+      <!-- distant range -->
+      <path class="range range-far" d="M0 292 L70 262 L120 276 L190 230 L226 248 L262 222 L318 256 L372 240 L430 196 L462 216 L486 206 L530 236 L580 222 L640 252 L700 176 L734 204 L756 190 L800 224 L846 210 L900 240 L960 188 L990 210 L1012 198 L1056 228 L1100 214 L1150 246 L1210 206 L1238 224 L1262 214 L1306 240 L1350 228 L1400 256 L1440 236 L1440 340 L0 340 Z"/>
+      <path class="snow snow-far" d="M960 188 L990 210 L980 206 L972 218 L963 208 L954 215 L943 210 L932 220 L920 213 Z M1210 206 L1238 224 L1229 220 L1221 231 L1213 222 L1205 228 L1195 223 L1185 232 L1174 226 Z"/>
+      <!-- middle range -->
+      <path class="range range-mid" d="M0 316 L60 296 L110 306 L170 262 L206 280 L236 270 L290 298 L340 286 L400 236 L430 256 L452 246 L494 276 L536 264 L590 292 L650 230 L680 256 L702 244 L744 274 L786 262 L840 290 L900 242 L930 262 L952 252 L994 278 L1036 266 L1090 294 L1140 250 L1168 270 L1192 260 L1234 284 L1276 272 L1330 300 L1380 276 L1412 290 L1440 280 L1440 340 L0 340 Z"/>
+      <path class="snow snow-mid" d="M900 242 L930 262 L920 258 L912 270 L903 260 L894 267 L884 262 L874 272 L862 264 Z M1140 250 L1168 270 L1159 266 L1151 277 L1143 268 L1135 274 L1125 269 L1115 278 L1105 272 Z"/>
+      <!-- front foothills (dark, forested) -->
+      <path class="range range-near" d="M0 322 L80 312 L150 320 L230 304 L310 316 L390 306 L470 318 L550 308 L630 320 L710 306 L790 318 L870 308 L950 320 L1030 306 L1110 318 L1190 308 L1270 320 L1350 308 L1440 318 L1440 340 L0 340 Z"/>
+    </svg>
     <div class="top-inner">
       <div>
-        <h1>NBA Scores</h1>
+        <h1>Doug's cooler NBA site</h1>
         <p id="updated" class="updated" aria-live="polite">Loading…</p>
       </div>
       <button type="button" id="refresh" class="btn refresh" aria-label="Refresh scores">
@@ -30,6 +54,7 @@
         <span class="refresh-label">Refresh</span>
       </button>
     </div>
+   </div>
     <nav class="tabs" aria-label="Views">
       <div class="tabs-inner" role="tablist">
         <button type="button" role="tab" id="tab-scores" class="tab" data-view="scores" aria-controls="view-scores" aria-selected="true">Scores</button>
@@ -108,11 +133,6 @@
     </section>
   </main>
 
-  <footer>
-    <p>Scores, schedules, TV listings, transactions and news from <a href="https://www.espn.com/nba/scoreboard" rel="noopener noreferrer">ESPN</a>. Times are Mountain Time (Denver). Tap or click a game for the box score, team stats and line score.</p>
-    <p>ESPN often doesn't list the Nuggets' local TV home, Altitude Sports (some games also air free on KTVD My20 and 9NEWS), so a Nuggets game with no Nuggets broadcast listed may still be on Altitude.</p>
-    <p>Unofficial page, not affiliated with the NBA or ESPN.</p>
-  </footer>
 
 
   <dialog id="game-modal" class="modal" aria-labelledby="gm-title">
