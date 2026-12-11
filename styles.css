@@ -947,3 +947,31 @@ main { padding-bottom: 2rem; }
   .tabs { padding-left: 0.2rem; padding-right: 0.2rem; }
   .tab { font-size: 0.8rem; padding-left: 0.25rem; padding-right: 0.25rem; }
 }
+
+/* Las Vegas odds (box score panel) */
+.odds { padding: 0.75rem 1rem 0.8rem; }
+.odds .gm-h3 { margin-bottom: 0.35rem; }
+.odds-table { border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 0.92rem; }
+.odds-table th, .odds-table td { padding: 0.22rem 1.1rem 0.22rem 0; text-align: left; white-space: nowrap; }
+.odds-table thead th { color: var(--muted); font-size: 0.74rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+.odds-table tbody td { font-weight: 650; }
+.odds-table .odds-when { padding-right: 0.9rem; color: var(--faint); font-size: 0.74rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+.odds-table:not(.odds-multi) .odds-when { display: none; }
+.odds-table tr.odds-open td, .odds-table tr.odds-open th { color: var(--muted); font-weight: 500; }
+.odds-table tr.odds-live td { color: var(--live); }
+.odds-ml span + span::before { content: " · "; }
+@media (max-width: 480px) {
+  .odds { padding: 0.65rem 0.75rem 0.7rem; }
+  .odds-table { font-size: 0.86rem; }
+  .odds-table th, .odds-table td { padding-right: 0.7rem; }
+  .odds-table .odds-when { padding-right: 0.55rem; }
+}
+@media (max-width: 360px) {
+  .odds { padding-left: 0.6rem; padding-right: 0.6rem; }
+  .odds-table { font-size: 0.82rem; }
+  .odds-table th, .odds-table td { padding-right: 0.55rem; }
+  .odds-ml span { display: block; }
+  .odds-ml span + span::before { content: none; }
+  .odds-table th, .odds-table td { padding-right: 0.45rem; }
+  .odds-table .odds-when { padding-right: 0.4rem; }
+}

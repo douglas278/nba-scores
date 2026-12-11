@@ -376,6 +376,128 @@ function parsePlayerGroup(teamBlock) {
 }
 
 // Parse ESPN summary JSON into a compact object. ok=false if it isn't a summary.
+// ---------------------------------------------------------------- odds
+// ESPN's game summary carries the sportsbook line in `pickcenter` (one entry, DraftKings).
+// Its top-level details / overUnder / moneyLine equal the `close` (pregame closing) values;
+// `open` holds the opening line, and `live` appears only while a game is in progress
+// (and can be "OFF" when the book has suspended betting).
+
+function oddsStr(v) {
+  if (v == null) return "";
+  const t = String(v).trim();
+  return !t || /^(off|n\/a|-)$/i.test(t) ? "" : t;
+}
+
+function fmtMoneyline(v) {
+  const t = oddsStr(v);
+  if (!t) return "";
+  if (/^even$/i.test(t)) return "EVEN";
+  const n = Number(t);
+  if (!Number.isFinite(n)) return "";
+  return n > 0 ? `+${n}` : String(n);
+}
+
+// Signed spread line for one team, like "-4.5", "+4.5", "PK".
+function fmtSpreadLine(v) {
+  const t = oddsStr(v).replace(/^[ou]/i, "");
+  if (!t) return "";
+  if (/^(pk|even)$/i.test(t) || Number(t) === 0) return "PK";
+  const n = Number(t);
+  if (!Number.isFinite(n)) return "";
+  return n > 0 && !t.startsWith("+") ? `+${t}` : t;
+}
+
+function fmtTotalLine(v) {
+  if (v == null || v === "") return "";
+  const t = oddsStr(v).replace(/^[ou]\s*/i, "");
+  return t && Number.isFinite(Number(t)) ? t : "";
+}
+
+// One set of lines (open, close or live) from a pickcenter entry.
+function oddsSet(pc, when, awayAbbr, homeAbbr) {
+  const ps = pc?.pointSpread || {};
+  const ml = pc?.moneyline || {};
+  const tot = pc?.total || {};
+  const awayLine = fmtSpreadLine(ps.away?.[when]?.line);
+  const homeLine = fmtSpreadLine(ps.home?.[when]?.line);
+  // Prefer the signed home line to decide the favorite; fall back to the away line.
+  let spread = "";
+  if (homeLine === "PK" || awayLine === "PK") spread = "PK";
+  else if (homeLine) spread = homeLine.startsWith("-") ? `${homeAbbr} ${homeLine}` : `${awayAbbr} -${homeLine.replace(/^\+/, "")}`;
+  else if (awayLine) spread = awayLine.startsWith("-") ? `${awayAbbr} ${awayLine}` : `${homeAbbr} -${awayLine.replace(/^\+/, "")}`;
+  const total = fmtTotalLine(tot.over?.[when]?.line) || fmtTotalLine(tot.under?.[when]?.line);
+  const mlAway = fmtMoneyline(ml.away?.[when]?.odds);
+  const mlHome = fmtMoneyline(ml.home?.[when]?.odds);
+  if (!spread && !total && !mlAway && !mlHome) return null;
+  return { spread, total, mlAway, mlHome };
+}
+
+export function parseOdds(json, away, home) {
+  const list = Array.isArray(json?.pickcenter) ? json.pickcenter : [];
+  const awayAbbr = away?.abbr || away?.short || "Away";
+  const homeAbbr = home?.abbr || home?.short || "Home";
+  for (const pc of list) {
+    if (!pc || typeof pc !== "object") continue;
+    let main = oddsSet(pc, "close", awayAbbr, homeAbbr);
+    if (!main) {
+      // Older shape without open/close: top-level fields.
+      const details = oddsStr(pc.details);
+      const total = fmtTotalLine(pc.overUnder);
+      const mlAway = fmtMoneyline(pc.awayTeamOdds?.moneyLine);
+      const mlHome = fmtMoneyline(pc.homeTeamOdds?.moneyLine);
+      if (details || total || mlAway || mlHome) main = { spread: details.toUpperCase() === "EVEN" ? "PK" : details, total, mlAway, mlHome };
+    } else if (!main.spread && oddsStr(pc.details)) {
+      main.spread = oddsStr(pc.details);
+    }
+    if (!main) continue;
+    return {
+      provider: oddsStr(pc.provider?.name),
+      main,
+      open: oddsSet(pc, "open", awayAbbr, homeAbbr),
+      live: oddsSet(pc, "live", awayAbbr, homeAbbr),
+    };
+  }
+  return null;
+}
+
+function sameOdds(a, b) {
+  if (!a || !b) return false;
+  return ["spread", "total", "mlAway", "mlHome"].every((k) => (a[k] || "") === (b[k] || ""));
+}
+
+export function oddsHtml(odds, away, home, state) {
+  if (!odds?.main) return "";
+  const awayAbbr = away?.abbr || away?.short || "Away";
+  const homeAbbr = home?.abbr || home?.short || "Home";
+  const ml = (set) => {
+    const parts = [];
+    if (set.mlAway) parts.push(`${awayAbbr} ${set.mlAway}`);
+    if (set.mlHome) parts.push(`${homeAbbr} ${set.mlHome}`);
+    return parts.map((p) => `<span>${esc(p)}</span>`).join("");
+  };
+  const hasOpen = odds.open && !sameOdds(odds.open, odds.main);
+  const hasLive = state === "in" && odds.live;
+  const rowLabel = state === "pre" ? "Current" : state === "in" ? "Pregame" : "Closing";
+  const rows = [];
+  if (hasOpen) rows.push(["Open", odds.open]);
+  rows.push([rowLabel, odds.main]);
+  if (hasLive) rows.push(["Live", odds.live]);
+  const multi = rows.length > 1;
+  const cell = (v) => `<td>${v ? esc(v) : ""}</td>`;
+  const mlCell = (set) => `<td class="odds-ml">${ml(set)}</td>`;
+  const body = rows
+    .map(([label, set]) => `<tr class="odds-${label.toLowerCase()}"><th scope="row" class="odds-when">${multi ? esc(label) : ""}</th>${cell(set.spread)}${cell(set.total)}${mlCell(set)}</tr>`)
+    .join("");
+  const provider = odds.provider ? ` <small>${esc(odds.provider)}</small>` : "";
+  return `<section class="odds card">
+    <h3 class="gm-h3 plain">Las Vegas odds${provider}</h3>
+    <table class="odds-table${multi ? " odds-multi" : ""}">
+      <thead><tr><th scope="col" class="odds-when"></th><th scope="col">Spread</th><th scope="col">Over/Under</th><th scope="col">Moneyline</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table>
+  </section>`;
+}
+
 export function parseSummary(json, eventId = "") {
   if (!json || typeof json !== "object") return { ok: false };
   const comp = json.header?.competitions?.[0];
@@ -428,6 +550,7 @@ export function parseSummary(json, eventId = "") {
     players,
     teamStats,
     nPeriods,
+    odds: parseOdds(json, away, home),
     hasBox: Boolean((players.away && (players.away.starters.length || players.away.bench.length || players.away.dnp.length)) ||
       (players.home && (players.home.starters.length || players.home.bench.length || players.home.dnp.length))),
   };
@@ -1802,6 +1925,7 @@ function renderGameModal() {
     const lineAway = { ...away, score: g?.away?.score && g.state !== "pre" ? g.away.score : away.score };
     const lineHome = { ...home, score: g?.home?.score && g.state !== "pre" ? g.home.score : home.score };
     parts.push(lineScoreHtml(lineAway, lineHome, g ? g.neutral : sum.neutral));
+    parts.push(oddsHtml(sum.odds, away, home, g?.state || sum.state));
 
     const gameState = g?.state || sum.state;
     if (sum.hasBox) {
